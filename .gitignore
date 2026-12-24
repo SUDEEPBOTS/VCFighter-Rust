@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+
+# Sessions & runtime state
+*.session
+*.session-journal
+*.sqlite
+*.db
+
+# Temp media & DSP outputs
+*.ogg
+*.opus
+*.mp3
+*.mp4
+*.wav
+*.pcm
+*_filtered.*
+/tmp/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
