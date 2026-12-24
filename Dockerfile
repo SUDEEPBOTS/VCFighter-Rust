@@ -1,5 +1,5 @@
 # Multi-stage build for VCFighter-Rust
-FROM rust:1.85-bookworm AS builder
+FROM rust:bookworm AS builder
 
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
