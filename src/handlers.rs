@@ -201,6 +201,7 @@ pub async fn handle_new_message(
                 &bot_client,
                 &bot_api,
                 &state,
+                &raw_msg,
                 chat_id,
                 sender_id,
                 msg_id,
@@ -236,86 +237,22 @@ pub async fn handle_new_message(
         }
     }
 
-    // Handle DM voice/audio streaming when in DM mode.
+    // Handle direct DM voice/audio streaming when in DM mode.
     if is_private && state.has_perm(sender_id, Perm::Voice).await {
         let settings = state.db.settings().await;
-        if settings.mode == StreamMode::Dm && is_audio_media(&raw_msg) {
-            let target = match state.db.primary_target().await.ok().flatten() {
-                Some(t) => t,
-                None => {
-                    bot_api
-                        .send_text(
-                            chat_id,
-                            Some(msg_id),
-                            &format!(
-                                "{} No active target chat set. Use <code>/join &lt;chat_id&gt;</code> first.",
-                                ctx.icon("WARN")
-                            ),
-                            ctx,
-                        )
-                        .await;
-                    return;
-                }
-            };
-            let Some(media) = raw_msg.media() else {
-                return;
-            };
-            let dest = PathBuf::from(&state.cfg.recordings_dir)
-                .join(format!("dm_{sender_id}_{msg_id}.ogg"));
-            if let Some(parent) = dest.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            if let Err(e) = bot_client
-                .download_media(media, ferogram::media::MediaQuality::Highest, &dest, None)
-                .await
-            {
-                bot_api
-                    .send_text(
-                        chat_id,
-                        Some(msg_id),
-                        &format!(
-                            "{} Download failed: <code>{}</code>",
-                            ctx.icon("CLOSE"),
-                            escape_html(&e.to_string())
-                        ),
-                        ctx,
-                    )
-                    .await;
-                return;
-            }
-            let dsp = state.db.dsp().await;
-            let loop_on = settings.call.loop_enabled;
-            match state.voice.play_file(target, &dest, &dsp, false, loop_on).await {
-                Ok(n) => {
-                    bot_api
-                        .send_text(
-                            chat_id,
-                            Some(msg_id),
-                            &format!(
-                                "{} Streaming in <code>{target}</code> via <b>{n}</b> assistant(s) (DSP: <code>{}</code> · Loop: <code>{}</code>)",
-                                ctx.icon("CHECK"),
-                                dsp.profile_name(),
-                                if loop_on { "ON" } else { "OFF" }
-                            ),
-                            ctx,
-                        )
-                        .await;
-                }
-                Err(e) => {
-                    bot_api
-                        .send_text(
-                            chat_id,
-                            Some(msg_id),
-                            &format!(
-                                "{} Stream failed: <code>{}</code>",
-                                ctx.icon("CLOSE"),
-                                escape_html(&e.to_string())
-                            ),
-                            ctx,
-                        )
-                        .await;
-                }
-            }
+        if settings.mode == StreamMode::Dm && is_playable_media(&raw_msg).is_some() {
+            stream_message_media(
+                &bot_client,
+                &bot_api,
+                &state,
+                &raw_msg,
+                chat_id,
+                sender_id,
+                msg_id,
+                None,
+                ctx,
+            )
+            .await;
         }
     }
 }
@@ -501,10 +438,142 @@ async fn handle_connect_input(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn stream_message_media(
+    bot_client: &ferogram::Client,
+    bot_api: &BotApi,
+    state: &AppState,
+    media_msg: &ferogram::update::IncomingMessage,
+    reply_chat_id: i64,
+    sender_id: i64,
+    reply_msg_id: i32,
+    explicit_target: Option<i64>,
+    ctx: EmojiCtx,
+) {
+    let target = match explicit_target {
+        Some(t) => t,
+        None if reply_chat_id < 0 => reply_chat_id,
+        None => match state.db.primary_target().await.ok().flatten() {
+            Some(t) => t,
+            None => {
+                bot_api
+                    .send_text(
+                        reply_chat_id,
+                        Some(reply_msg_id),
+                        &format!(
+                            "{} No active target VC set.\nJoin one first with <code>/join &lt;chat_id&gt;</code>, then reply with <code>/play</code>.",
+                            ctx.icon("WARN")
+                        ),
+                        ctx,
+                    )
+                    .await;
+                return;
+            }
+        },
+    };
+    if state.pool.online_count() == 0 {
+        let card = RichCard {
+            html: format!(
+                "{} No assistant is connected yet. Tap <b>Connect</b> to add one first.",
+                ctx.icon("WARN")
+            ),
+            buttons: vec![vec![RichButton::cb_styled(
+                ctx,
+                Some("KEY"),
+                "Connect",
+                "panel:connect",
+                Some(BtnStyle::Success),
+            )]],
+            premium_used: ctx.premium,
+        };
+        let _ = bot_api.send_card(reply_chat_id, Some(reply_msg_id), &card).await;
+        return;
+    }
+
+    let Some(is_video) = is_playable_media(media_msg) else {
+        bot_api
+            .send_text(
+                reply_chat_id,
+                Some(reply_msg_id),
+                &format!(
+                    "{} Reply to a voice note, audio file, or video with <code>/play</code>.",
+                    ctx.icon("INFO")
+                ),
+                ctx,
+            )
+            .await;
+        return;
+    };
+    let Some(media) = media_msg.media() else {
+        return;
+    };
+    let ext = if is_video { "mp4" } else { "ogg" };
+    let dest = PathBuf::from(&state.cfg.recordings_dir)
+        .join(format!("play_{sender_id}_{}.{ext}", media_msg.id()));
+    if let Some(parent) = dest.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if let Err(e) = bot_client
+        .download_media(media, ferogram::media::MediaQuality::Highest, &dest, None)
+        .await
+    {
+        bot_api
+            .send_text(
+                reply_chat_id,
+                Some(reply_msg_id),
+                &format!(
+                    "{} Download failed: <code>{}</code>",
+                    ctx.icon("CLOSE"),
+                    escape_html(&e.to_string())
+                ),
+                ctx,
+            )
+            .await;
+        return;
+    }
+
+    let settings = state.db.settings().await;
+    let dsp = state.db.dsp().await;
+    let loop_on = settings.call.loop_enabled;
+    match state.voice.play_file(target, &dest, &dsp, is_video, loop_on).await {
+        Ok(n) => {
+            bot_api
+                .send_text(
+                    reply_chat_id,
+                    Some(reply_msg_id),
+                    &format!(
+                        "{} Streaming in <code>{target}</code> via <b>{n}</b> assistant(s)\n<blockquote>{} <b>DSP:</b> <code>{}</code> · <b>Loop:</b> <code>{}</code></blockquote>",
+                        ctx.icon("CHECK"),
+                        ctx.icon("SLIDERS"),
+                        dsp.profile_name(),
+                        if loop_on { "ON" } else { "OFF" }
+                    ),
+                    ctx,
+                )
+                .await;
+        }
+        Err(e) => {
+            bot_api
+                .send_text(
+                    reply_chat_id,
+                    Some(reply_msg_id),
+                    &format!(
+                        "{} Stream failed: <code>{}</code>",
+                        ctx.icon("CLOSE"),
+                        escape_html(&e.to_string())
+                    ),
+                    ctx,
+                )
+                .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_command(
     bot_client: &ferogram::Client,
     bot_api: &BotApi,
     state: &AppState,
+    raw_msg: &ferogram::update::IncomingMessage,
     chat_id: i64,
     sender_id: i64,
     msg_id: i32,
@@ -928,6 +997,82 @@ async fn dispatch_command(
                 .send_text(chat_id, Some(msg_id), &format!("{} Removed <code>{target_uid}</code> from sudo list.", ctx.icon("TRASH")), ctx)
                 .await;
         }
+        "play" => {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Voice, ctx).await {
+                return;
+            }
+            let explicit_target: Option<i64> = args.trim().parse().ok();
+            let target_msg = if is_playable_media(raw_msg).is_some() {
+                Some(raw_msg.clone())
+            } else if raw_msg.reply_to_message_id().is_some() {
+                raw_msg.get_reply_with(bot_client).await.ok().flatten()
+            } else {
+                None
+            };
+            let Some(media_msg) = target_msg.filter(|m| is_playable_media(m).is_some()) else {
+                bot_api
+                    .send_text(
+                        chat_id,
+                        Some(msg_id),
+                        &format!(
+                            "{} Reply to a voice note, audio file, or video with <code>/play</code>.\n<i>(Optional: <code>/play &lt;chat_id&gt;</code>)</i>",
+                            ctx.icon("INFO")
+                        ),
+                        ctx,
+                    )
+                    .await;
+                return;
+            };
+            stream_message_media(
+                bot_client,
+                bot_api,
+                state,
+                &media_msg,
+                chat_id,
+                sender_id,
+                msg_id,
+                explicit_target,
+                ctx,
+            )
+            .await;
+        }
+        "sudo" => {
+            if !state.is_owner(sender_id).await {
+                bot_api
+                    .send_text(chat_id, Some(msg_id), &format!("{} Owner only.", ctx.icon("LOCK")), ctx)
+                    .await;
+                return;
+            }
+            let list = state.db.sudo_list().await;
+            let perms = state.db.sudo_perms().await;
+            let body = if list.is_empty() {
+                "<i>No sudo users added yet.</i>".to_string()
+            } else {
+                list.iter()
+                    .enumerate()
+                    .map(|(i, id)| format!("{}. <code>{id}</code>", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let card = RichCard {
+                html: format!(
+                    "{} <b>Sudo Manager</b>\n\n<blockquote>{body}</blockquote>\n<blockquote>{} <b>Permissions Enabled:</b> <code>{}/5</code>\n\
+                     {} <code>/addsudo &lt;user_id&gt;</code> · <code>/delsudo &lt;user_id&gt;</code>\n\
+                     {} <code>/sudolist</code> · <code>/sudoperms</code></blockquote>",
+                    ctx.icon("CROWN"),
+                    ctx.icon("SHIELD"),
+                    perms.enabled_count(),
+                    ctx.icon("PLUS"),
+                    ctx.icon("SETTINGS"),
+                ),
+                buttons: vec![vec![
+                    RichButton::cb_styled(ctx, Some("SHIELD"), "Sudo Access", "panel:sudo_perms", Some(BtnStyle::Primary)),
+                    RichButton::cb_styled(ctx, Some("BACK"), "Control Panel", "panel:home", None),
+                ]],
+                premium_used: ctx.premium,
+            };
+            let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
+        }
         "sudolist" => {
             if !state.is_owner(sender_id).await {
                 bot_api
@@ -954,7 +1099,23 @@ async fn dispatch_command(
                 )
                 .await;
         }
-        _ => {}
+        other => {
+            if is_private {
+                let card = RichCard {
+                    html: format!(
+                        "{} Unknown command <code>/{}</code>.\nUse <code>/help</code> or tap below to see available commands.",
+                        ctx.icon("INFO"),
+                        escape_html(other)
+                    ),
+                    buttons: vec![vec![
+                        RichButton::cb_styled(ctx, Some("INFO"), "Commands", "panel:help", Some(BtnStyle::Primary)),
+                        RichButton::cb_styled(ctx, Some("SETTINGS"), "Control Panel", "panel:home", None),
+                    ]],
+                    premium_used: ctx.premium,
+                };
+                let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
+            }
+        }
     }
 }
 
@@ -1307,17 +1468,29 @@ async fn build_live_ping(
     )
 }
 
-fn is_audio_media(raw_msg: &ferogram::update::IncomingMessage) -> bool {
+/// Returns `Some(is_video)` for voice notes, audio files, audio documents, or videos.
+fn is_playable_media(raw_msg: &ferogram::update::IncomingMessage) -> Option<bool> {
     let Some(tl::enums::MessageMedia::Document(doc)) = raw_msg.media() else {
-        return false;
+        return None;
     };
     let Some(tl::enums::Document::Document(d)) = doc.document.as_ref() else {
-        return false;
+        return None;
     };
-    d.mime_type.starts_with("audio/")
+    if d.mime_type.starts_with("audio/")
         || d.attributes
             .iter()
             .any(|a| matches!(a, tl::enums::DocumentAttribute::Audio(_)))
+    {
+        return Some(false);
+    }
+    if d.mime_type.starts_with("video/")
+        || d.attributes
+            .iter()
+            .any(|a| matches!(a, tl::enums::DocumentAttribute::Video(_)))
+    {
+        return Some(true);
+    }
+    None
 }
 
 fn parse_command(text: &str) -> Option<(String, &str)> {

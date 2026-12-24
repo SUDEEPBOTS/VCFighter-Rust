@@ -175,6 +175,7 @@ pub fn build_help_card(ctx: EmojiCtx) -> RichCard {
     let html = format!(
         "{info} <b>{hdr}</b>\n\n\
          <blockquote expandable>{mic} <b>{vc}</b>\n\
+         {play} <code>/play</code> — Reply to voice/audio/video to stream\n\
          {play} <code>/join [chat_id]</code> — Connect assistants to VC\n\
          {stop} <code>/leave [chat_id]</code> — Disconnect assistants\n\
          {mute} <code>/stop</code> — Stop streams &amp; clean temp files\n\
@@ -197,7 +198,7 @@ pub fn build_help_card(ctx: EmojiCtx) -> RichCard {
          {users} <code>/userbots</code> — Assistant pool, RTT &amp; Logout\n\
          {plus} <code>/addub &lt;session&gt;</code> — Hot-add Pyrogram v2 session\n\
          {trash} <code>/delub &lt;index&gt;</code> — Remove assistant session\n\
-         {crown} <code>/addsudo</code> / <code>/delsudo</code> / <code>/sudolist</code>\n\
+         {crown} <code>/sudo</code> — Sudo list, usage &amp; permissions\n\
          {lock} <code>/sudoperms</code> — Configure sudo user permissions</blockquote>",
         info = ctx.icon("INFO"),
         hdr = small_caps("COMMAND REFERENCE"),
