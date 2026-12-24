@@ -552,18 +552,17 @@ async fn stream_message_media(
                 .await;
         }
         Err(e) => {
-            bot_api
-                .send_text(
-                    reply_chat_id,
-                    Some(reply_msg_id),
-                    &format!(
-                        "{} Stream failed: <code>{}</code>",
-                        ctx.icon("CLOSE"),
-                        escape_html(&e.to_string())
-                    ),
-                    ctx,
-                )
-                .await;
+            let err_str = e.to_string();
+            let guide = format_stream_error_guide(ctx, target, &err_str);
+            let card = RichCard {
+                html: guide,
+                buttons: vec![vec![
+                    RichButton::cb_styled(ctx, Some("INFO"), "How to Setup", "panel:help", Some(BtnStyle::Primary)),
+                    RichButton::cb_styled(ctx, Some("KEY"), "Assistants", "panel:userbots", None),
+                ]],
+                premium_used: ctx.premium,
+            };
+            let _ = bot_api.send_card(reply_chat_id, Some(reply_msg_id), &card).await;
         }
     }
 }
@@ -832,12 +831,22 @@ async fn dispatch_command(
                         .await;
                 }
                 Err(e) => {
-                    bot_api
-                        .send_text(
+                    let guide = format_stream_error_guide(ctx, target, &e.to_string());
+                    let _ = bot_api
+                        .send_card(
                             chat_id,
                             Some(msg_id),
-                            &format!("{} Join failed: <code>{}</code>", ctx.icon("CLOSE"), escape_html(&e.to_string())),
-                            ctx,
+                            &RichCard {
+                                html: guide,
+                                buttons: vec![vec![RichButton::cb_styled(
+                                    ctx,
+                                    Some("USERS"),
+                                    "Assistants",
+                                    "panel:userbots",
+                                    Some(BtnStyle::Primary),
+                                )]],
+                                premium_used: ctx.premium,
+                            },
                         )
                         .await;
                 }
@@ -878,7 +887,7 @@ async fn dispatch_command(
             }
             let list = state.db.list_targets().await;
             let body = if list.is_empty() {
-                "<i>No saved targets yet. Use <code>/join &lt;chat_id&gt;</code>.</i>".to_string()
+                "<i>No saved targets yet.\nUse <code>/settarget &lt;chat_id&gt;</code> or <code>/join &lt;chat_id&gt;</code>.</i>".to_string()
             } else {
                 list.iter()
                     .enumerate()
@@ -890,7 +899,42 @@ async fn dispatch_command(
                 .send_text(
                     chat_id,
                     Some(msg_id),
-                    &format!("{} <b>Saved Targets</b> ({})\n<blockquote>{body}</blockquote>", ctx.icon("BROADCAST"), list.len()),
+                    &format!("{} <b>Saved Targets</b> ({})\n<blockquote>{body}</blockquote>\n<i>Tip: Use <code>/settarget -100...</code> to change the active target VC.</i>", ctx.icon("BROADCAST"), list.len()),
+                    ctx,
+                )
+                .await;
+        }
+        "settarget" | "target" => {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Targets, ctx).await {
+                return;
+            }
+            let target: i64 = match args.trim().parse::<i64>() {
+                Ok(id) => id,
+                Err(_) if !is_private => chat_id,
+                Err(_) => {
+                    bot_api
+                        .send_text(
+                            chat_id,
+                            Some(msg_id),
+                            &format!(
+                                "{} Usage: <code>/settarget -1001234567890</code>\n<i>(Or run <code>/settarget</code> inside your target group!)</i>",
+                                ctx.icon("INFO")
+                            ),
+                            ctx,
+                        )
+                        .await;
+                    return;
+                }
+            };
+            let _ = state.db.upsert_target(target, "").await;
+            bot_api
+                .send_text(
+                    chat_id,
+                    Some(msg_id),
+                    &format!(
+                        "{} Target VC set to <code>{target}</code>.\n<blockquote>1. Make sure both bot &amp; assistant are in that group.\n2. Start the Voice Chat in that group.\n3. Send a voice note or reply <code>/play</code> here!</blockquote>",
+                        ctx.icon("CHECK")
+                    ),
                     ctx,
                 )
                 .await;
@@ -1465,6 +1509,50 @@ async fn build_live_ping(
         targets,
         sudo_count,
         mem_mb,
+    )
+}
+
+fn format_stream_error_guide(ctx: EmojiCtx, target: i64, raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    if low.contains("assistant_not_in_chat")
+        || low.contains("stale access hash")
+        || low.contains("channel_private")
+        || low.contains("channel_invalid")
+    {
+        return format!(
+            "{} <b>Assistant Not Found in Group</b>\n\
+             <blockquote>Target: <code>{target}</code>\n\n\
+             <b>How to fix:</b>\n\
+             1. Add your connected <b>assistant account</b> to the group.\n\
+             2. Add the bot to the group (optional for <code>/id</code> &amp; group commands).\n\
+             3. Start a <b>Voice Chat</b> in that group.\n\
+             4. Run <code>/settarget {target}</code> and reply <code>/play</code>!</blockquote>",
+            ctx.icon("WARN")
+        );
+    }
+    if low.contains("no_active_vc") || low.contains("no active voice chat") {
+        return format!(
+            "{} <b>No Active Voice Chat</b>\n\
+             <blockquote>Target: <code>{target}</code>\n\n\
+             Turn ON the Voice Chat in that group first, then send your voice note or <code>/play</code> again.</blockquote>",
+            ctx.icon("WARN")
+        );
+    }
+    if low.contains("groupcall_forbidden") || low.contains("chat_write_forbidden") {
+        return format!(
+            "{} <b>Permission Denied in Group</b>\n\
+             <blockquote>Target: <code>{target}</code>\n\n\
+             Check that the assistant is allowed to join and speak in the Voice Chat (not muted/banned).</blockquote>",
+            ctx.icon("LOCK")
+        );
+    }
+    format!(
+        "{} <b>Stream Failed</b>\n\
+         <blockquote>Target: <code>{target}</code>\n\
+         Reason: <code>{}</code>\n\n\
+         <i>Check: assistant in group · VC active · <code>/settarget -100...</code></i></blockquote>",
+        ctx.icon("CLOSE"),
+        escape_html(raw)
     )
 }
 

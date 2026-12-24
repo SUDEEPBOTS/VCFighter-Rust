@@ -192,7 +192,7 @@ pub fn build_help_card(ctx: EmojiCtx) -> RichCard {
          {diamond} <code>/emoji &lt;auto|premium|standard&gt;</code> — Adaptive emoji mode\n\
          {ping} <code>/stats</code> / <code>/ping</code> — Live latency &amp; system stats\n\
          {user} <code>/id</code> — Your ID, Chat ID &amp; Premium status\n\
-         {bcast} <code>/targets</code> — Saved target voice chats</blockquote>\n\n\
+         {bcast} <code>/targets</code> / <code>/settarget [chat_id]</code> — Target voice chats</blockquote>\n\n\
          <blockquote expandable>{shield} <b>{admin}</b>\n\
          {key} <code>/connect</code> — Add assistant (Manual / Phone OTP)\n\
          {users} <code>/userbots</code> — Assistant pool, RTT &amp; Logout\n\

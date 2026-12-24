@@ -137,6 +137,7 @@ impl VoiceEngine {
         }
 
         let mut started = 0usize;
+        let mut last_err = String::new();
         for idx in indices {
             let Some(client) = self.pool.client(idx) else {
                 continue;
@@ -149,6 +150,7 @@ impl VoiceEngine {
                         c
                     }
                     Err(e) => {
+                        last_err = e.to_string();
                         warn!("Group call lookup failed ({chat_id}): {e}");
                         continue;
                     }
@@ -189,6 +191,7 @@ impl VoiceEngine {
                         );
                     }
                     Err(e) => {
+                        last_err = e.to_string();
                         self.joined.remove(&(chat_id, idx));
                         warn!("play_media failed ({chat_id}, #{idx}): {e}");
                     }
@@ -213,7 +216,12 @@ impl VoiceEngine {
             }
         }
         if started == 0 {
-            return Err(anyhow!("Failed to start stream in {chat_id}"));
+            let reason = if last_err.is_empty() {
+                "unknown error".to_string()
+            } else {
+                last_err
+            };
+            return Err(anyhow!("{reason}"));
         }
         Ok(started)
     }
@@ -315,6 +323,50 @@ impl VoiceEngine {
         self.handles.remove(&assistant_index);
     }
 
+    async fn resolve_channel_access_hash(
+        &self,
+        client: &ferogram::Client,
+        channel_id: i64,
+    ) -> Option<i64> {
+        if let Some(ah) = self.db.cached_access_hash(channel_id) {
+            if ah != 0 {
+                return Some(ah);
+            }
+        }
+        // Scan assistant dialogs once to hydrate real channel access_hashes into MongoDB.
+        if let Ok(res) = client
+            .invoke(&tl::functions::messages::GetDialogs {
+                exclude_pinned: false,
+                folder_id: None,
+                offset_date: 0,
+                offset_id: 0,
+                offset_peer: tl::enums::InputPeer::Empty,
+                limit: 100,
+                hash: 0,
+            })
+            .await
+        {
+            let chats = match res {
+                tl::enums::messages::Dialogs::Dialogs(d) => d.chats,
+                tl::enums::messages::Dialogs::Slice(d) => d.chats,
+                tl::enums::messages::Dialogs::NotModified(_) => Vec::new(),
+            };
+            let mut found = None;
+            for ch in chats {
+                if let tl::enums::Chat::Channel(c) = ch {
+                    if let Some(ah) = c.access_hash {
+                        self.db.store_access_hash(c.id, ah).await;
+                        if c.id == channel_id {
+                            found = Some(ah);
+                        }
+                    }
+                }
+            }
+            return found;
+        }
+        None
+    }
+
     async fn resolve_group_call(
         &self,
         client: &ferogram::Client,
@@ -325,36 +377,88 @@ impl VoiceEngine {
         }
         if chat_id < -TELEGRAM_CHANNEL_PREFIX {
             let channel_id = -(chat_id + TELEGRAM_CHANNEL_PREFIX);
-            let access_hash = self.db.cached_access_hash(channel_id).unwrap_or(0);
-            let full = client
+            let mut access_hash = self
+                .resolve_channel_access_hash(client, channel_id)
+                .await
+                .unwrap_or(0);
+            if access_hash == 0 {
+                return Err(anyhow!(
+                    "assistant_not_in_chat: assistant cannot see group {chat_id}"
+                ));
+            }
+            let first = client
                 .invoke(&tl::functions::channels::GetFullChannel {
                     channel: tl::enums::InputChannel::InputChannel(tl::types::InputChannel {
                         channel_id,
                         access_hash,
                     }),
                 })
-                .await
-                .map_err(|e| anyhow!("GetFullChannel({channel_id}) failed: {e}"))?;
+                .await;
+            let full = match first {
+                Ok(f) => f,
+                Err(_) => {
+                    // Refresh dialogs once in case access_hash rotated/went stale.
+                    if let Ok(res) = client
+                        .invoke(&tl::functions::messages::GetDialogs {
+                            exclude_pinned: false,
+                            folder_id: None,
+                            offset_date: 0,
+                            offset_id: 0,
+                            offset_peer: tl::enums::InputPeer::Empty,
+                            limit: 100,
+                            hash: 0,
+                        })
+                        .await
+                    {
+                        let chats = match res {
+                            tl::enums::messages::Dialogs::Dialogs(d) => d.chats,
+                            tl::enums::messages::Dialogs::Slice(d) => d.chats,
+                            tl::enums::messages::Dialogs::NotModified(_) => Vec::new(),
+                        };
+                        for ch in chats {
+                            if let tl::enums::Chat::Channel(c) = ch {
+                                if let Some(ah) = c.access_hash {
+                                    self.db.store_access_hash(c.id, ah).await;
+                                    if c.id == channel_id {
+                                        access_hash = ah;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    client
+                        .invoke(&tl::functions::channels::GetFullChannel {
+                            channel: tl::enums::InputChannel::InputChannel(
+                                tl::types::InputChannel {
+                                    channel_id,
+                                    access_hash,
+                                },
+                            ),
+                        })
+                        .await
+                        .map_err(|e| anyhow!("assistant_not_in_chat: {e}"))?
+                }
+            };
             let tl::enums::messages::ChatFull::ChatFull(cf) = full;
             if let tl::enums::ChatFull::ChannelFull(full_ch) = cf.full_chat {
                 if let Some(call) = full_ch.call {
                     return Ok(call);
                 }
             }
-            return Err(anyhow!("No active group call in channel {chat_id}"));
+            return Err(anyhow!("no_active_vc: no active voice chat in {chat_id}"));
         }
         let cid = -chat_id;
         let full = client
             .invoke(&tl::functions::messages::GetFullChat { chat_id: cid })
             .await
-            .map_err(|e| anyhow!("GetFullChat({cid}) failed: {e}"))?;
+            .map_err(|e| anyhow!("assistant_not_in_chat: {e}"))?;
         let tl::enums::messages::ChatFull::ChatFull(cf) = full;
         if let tl::enums::ChatFull::ChatFull(fc) = cf.full_chat {
             if let Some(call) = fc.call {
                 return Ok(call);
             }
         }
-        Err(anyhow!("No active group call in chat {chat_id}"))
+        Err(anyhow!("no_active_vc: no active voice chat in {chat_id}"))
     }
 
     #[cfg(feature = "voice-native")]
