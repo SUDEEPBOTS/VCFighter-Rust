@@ -5,9 +5,9 @@ mod config;
 mod db;
 mod dsp;
 mod handlers;
+mod login;
 mod session;
 mod state;
-mod tgtools;
 mod ui;
 mod userbot;
 mod voice;
@@ -52,13 +52,11 @@ async fn main() -> Result<()> {
     }
 
     let voice = VoiceEngine::new(db.clone(), pool.clone());
-    let tgtools = tgtools::TgToolsClient::new(std::env::var("TGTOOLS_API_URL").ok());
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         db,
         pool,
         voice,
-        tgtools,
         started_at: Instant::now(),
     });
 

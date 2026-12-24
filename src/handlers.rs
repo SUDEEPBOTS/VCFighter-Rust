@@ -1,11 +1,11 @@
-//! Command router, interactive Connect wizard (`Manual` + `tgtools.dpdns.org` Phone/OTP/2FA),
+//! Command router, interactive Connect wizard (`Manual` + native built-in MTProto Phone/OTP/2FA),
 //! inline panel callbacks, and adaptive Premium emoji resolver.
 
 use crate::bot_api::BotApi;
 use crate::config::{DspSettings, EmojiMode, PitchMode, StreamMode};
 use crate::db::{unix_now, UserbotRecord};
+use crate::login::{start_phone_login, submit_2fa, submit_otp, LoginState, StepResult};
 use crate::state::AppState;
-use crate::tgtools::VerifyOutcome;
 use crate::ui::emoji::{escape_html, EmojiCtx};
 use crate::ui::rich::{
     build_audio_card, build_config_card, build_connect_card, build_dsp_card, build_help_card,
@@ -30,12 +30,14 @@ static USER_CACHE: Lazy<DashMap<i64, (bool, String, Instant)>> = Lazy::new(DashM
 enum ConnectStep {
     AwaitManualSession,
     AwaitPhone,
-    AwaitOtp { session_token: String },
-    Await2fa { session_token: String },
+    AwaitOtp,
+    Await2fa,
 }
 
 /// Active interactive Connect wizard state per owner DM `user_id`.
 static CONNECT_FLOWS: Lazy<DashMap<i64, (ConnectStep, Instant)>> = Lazy::new(DashMap::new);
+/// Live temporary MTProto login handles owned per owner DM `user_id`.
+static LOGIN_SESSIONS: Lazy<DashMap<i64, LoginState>> = Lazy::new(DashMap::new);
 
 pub fn peer_to_bot_api_id(peer: &tl::enums::Peer) -> i64 {
     match peer {
@@ -97,15 +99,10 @@ fn cancel_card(ctx: EmojiCtx, html: String) -> RichCard {
     }
 }
 
-async fn clear_connect_flow(state: &AppState, user_id: i64) {
-    if let Some((_, (step, _))) = CONNECT_FLOWS.remove(&user_id) {
-        match step {
-            ConnectStep::AwaitOtp { session_token }
-            | ConnectStep::Await2fa { session_token } => {
-                state.tgtools.cancel(&session_token).await;
-            }
-            _ => {}
-        }
+async fn clear_connect_flow(user_id: i64) {
+    CONNECT_FLOWS.remove(&user_id);
+    if let Some((_, ls)) = LOGIN_SESSIONS.remove(&user_id) {
+        ls.cancel();
     }
 }
 
@@ -336,7 +333,7 @@ async fn handle_connect_input(
     let text = raw_text.trim();
     match step {
         ConnectStep::AwaitManualSession => {
-            CONNECT_FLOWS.remove(&sender_id);
+            clear_connect_flow(sender_id).await;
             bot_api.delete_message(chat_id, msg_id).await;
             finalize_assistant_session(bot_api, state, chat_id, sender_id, text, ctx).await;
         }
@@ -353,16 +350,14 @@ async fn handle_connect_input(
                 let _ = bot_api.send_card(chat_id, None, &c).await;
                 return;
             }
-            match state.tgtools.send_code(&phone).await {
-                Ok(session_token) => {
-                    CONNECT_FLOWS.insert(
-                        sender_id,
-                        (ConnectStep::AwaitOtp { session_token }, Instant::now()),
-                    );
+            match start_phone_login(state.cfg.api_id, &state.cfg.api_hash, &phone).await {
+                Ok(login_state) => {
+                    LOGIN_SESSIONS.insert(sender_id, login_state);
+                    CONNECT_FLOWS.insert(sender_id, (ConnectStep::AwaitOtp, Instant::now()));
                     let c = cancel_card(
                         ctx,
                         format!(
-                            "{} <b>OTP Sent</b>\n<blockquote>{} Enter the verification code sent to your Telegram app for <code>{}</code>.\n(Spaces are fine, e.g. <code>1 2 3 4 5</code>)</blockquote>",
+                            "{} <b>OTP Sent</b>\n<blockquote>{} Enter the verification code sent to Telegram for <code>{}</code>.\n(Spaces are fine, e.g. <code>1 2 3 4 5</code>)</blockquote>",
                             ctx.icon("SEND"),
                             ctx.icon("KEY"),
                             escape_html(&phone)
@@ -371,7 +366,7 @@ async fn handle_connect_input(
                     let _ = bot_api.send_card(chat_id, None, &c).await;
                 }
                 Err(e) => {
-                    CONNECT_FLOWS.remove(&sender_id);
+                    clear_connect_flow(sender_id).await;
                     bot_api
                         .send_text(
                             chat_id,
@@ -387,14 +382,27 @@ async fn handle_connect_input(
                 }
             }
         }
-        ConnectStep::AwaitOtp { session_token } => {
+        ConnectStep::AwaitOtp => {
             bot_api.delete_message(chat_id, msg_id).await;
-            match state.tgtools.verify_code(&session_token, text).await {
-                Ok(VerifyOutcome::TwoFactorRequired { session_token: tok2 }) => {
-                    CONNECT_FLOWS.insert(
-                        sender_id,
-                        (ConnectStep::Await2fa { session_token: tok2 }, Instant::now()),
+            let Some((_, ls)) = LOGIN_SESSIONS.remove(&sender_id) else {
+                clear_connect_flow(sender_id).await;
+                bot_api
+                    .send_text(chat_id, None, &format!("{} Login session expired. Tap Connect again.", ctx.icon("WARN")), ctx)
+                    .await;
+                return;
+            };
+            match submit_otp(ls, text).await {
+                Ok((Some(kept), _)) => {
+                    LOGIN_SESSIONS.insert(sender_id, kept);
+                    let c = cancel_card(
+                        ctx,
+                        format!("{} Please send the numeric OTP digits (e.g. <code>1 2 3 4 5</code>).", ctx.icon("WARN")),
                     );
+                    let _ = bot_api.send_card(chat_id, None, &c).await;
+                }
+                Ok((None, StepResult::Need2fa { next })) => {
+                    LOGIN_SESSIONS.insert(sender_id, next);
+                    CONNECT_FLOWS.insert(sender_id, (ConnectStep::Await2fa, Instant::now()));
                     let c = cancel_card(
                         ctx,
                         format!(
@@ -405,9 +413,12 @@ async fn handle_connect_input(
                     );
                     let _ = bot_api.send_card(chat_id, None, &c).await;
                 }
-                Ok(VerifyOutcome::Completed {
-                    pyrogram_v2_session, ..
-                }) => {
+                Ok((
+                    None,
+                    StepResult::Done {
+                        pyrogram_v2_session, ..
+                    },
+                )) => {
                     CONNECT_FLOWS.remove(&sender_id);
                     finalize_assistant_session(
                         bot_api,
@@ -420,22 +431,33 @@ async fn handle_connect_input(
                     .await;
                 }
                 Err(e) => {
-                    let c = cancel_card(
-                        ctx,
-                        format!(
-                            "{} OTP verification failed: <code>{}</code>\nTry sending the code again or tap Cancel.",
-                            ctx.icon("CLOSE"),
-                            escape_html(&e.to_string())
-                        ),
-                    );
-                    let _ = bot_api.send_card(chat_id, None, &c).await;
+                    CONNECT_FLOWS.remove(&sender_id);
+                    bot_api
+                        .send_text(
+                            chat_id,
+                            None,
+                            &format!(
+                                "{} OTP verification failed: <code>{}</code>\nTap <b>Connect</b> to try again.",
+                                ctx.icon("CLOSE"),
+                                escape_html(&e.to_string())
+                            ),
+                            ctx,
+                        )
+                        .await;
                 }
             }
         }
-        ConnectStep::Await2fa { session_token } => {
+        ConnectStep::Await2fa => {
             bot_api.delete_message(chat_id, msg_id).await;
-            match state.tgtools.verify_2fa(&session_token, text).await {
-                Ok(VerifyOutcome::Completed {
+            let Some((_, ls)) = LOGIN_SESSIONS.remove(&sender_id) else {
+                clear_connect_flow(sender_id).await;
+                bot_api
+                    .send_text(chat_id, None, &format!("{} 2FA session expired. Tap Connect again.", ctx.icon("WARN")), ctx)
+                    .await;
+                return;
+            };
+            match submit_2fa(ls, text).await {
+                Ok(StepResult::Done {
                     pyrogram_v2_session, ..
                 }) => {
                     CONNECT_FLOWS.remove(&sender_id);
@@ -449,27 +471,28 @@ async fn handle_connect_input(
                     )
                     .await;
                 }
-                Ok(VerifyOutcome::TwoFactorRequired { session_token: tok2 }) => {
-                    CONNECT_FLOWS.insert(
-                        sender_id,
-                        (ConnectStep::Await2fa { session_token: tok2 }, Instant::now()),
-                    );
+                Ok(StepResult::Need2fa { next }) => {
+                    LOGIN_SESSIONS.insert(sender_id, next);
                     let c = cancel_card(
                         ctx,
-                        format!("{} Incorrect 2FA password. Try again or tap Cancel.", ctx.icon("WARN")),
+                        format!("{} 2FA password required. Try again or tap Cancel.", ctx.icon("WARN")),
                     );
                     let _ = bot_api.send_card(chat_id, None, &c).await;
                 }
                 Err(e) => {
-                    let c = cancel_card(
-                        ctx,
-                        format!(
-                            "{} 2FA failed: <code>{}</code>\nTry again or tap Cancel.",
-                            ctx.icon("CLOSE"),
-                            escape_html(&e.to_string())
-                        ),
-                    );
-                    let _ = bot_api.send_card(chat_id, None, &c).await;
+                    CONNECT_FLOWS.remove(&sender_id);
+                    bot_api
+                        .send_text(
+                            chat_id,
+                            None,
+                            &format!(
+                                "{} 2FA verification failed: <code>{}</code>\nTap <b>Connect</b> to try again.",
+                                ctx.icon("CLOSE"),
+                                escape_html(&e.to_string())
+                            ),
+                            ctx,
+                        )
+                        .await;
                 }
             }
         }
@@ -514,7 +537,7 @@ async fn dispatch_command(
             let _ = bot_api.send_card(chat_id, Some(msg_id), &build_help_card(ctx)).await;
         }
         "cancel" => {
-            clear_connect_flow(state, sender_id).await;
+            clear_connect_flow(sender_id).await;
             bot_api
                 .send_text(chat_id, Some(msg_id), &format!("{} Active flow cancelled.", ctx.icon("CHECK")), ctx)
                 .await;
@@ -979,7 +1002,7 @@ pub async fn handle_callback(
             return;
         }
         if data == "connect:cancel" {
-            clear_connect_flow(&state, user_id).await;
+            clear_connect_flow(user_id).await;
             bot_api.answer_callback(query_id, Some("Cancelled"), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_connect_card(ctx)).await;
             return;
@@ -1010,7 +1033,7 @@ pub async fn handle_callback(
             let c = cancel_card(
                 ctx,
                 format!(
-                    "{} <b>Add by Number</b>\n<blockquote>{} Send your phone number with country code (e.g. <code>+919876543210</code>).\nPowered by <code>tgtools.dpdns.org</code>.</blockquote>",
+                    "{} <b>Add by Number</b>\n<blockquote>{} Send your phone number with country code (e.g. <code>+919876543210</code>).\nDirect native Telegram MTProto sign-in (with 2FA support).</blockquote>",
                     ctx.icon("SEND"),
                     ctx.icon("USER")
                 ),

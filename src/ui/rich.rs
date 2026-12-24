@@ -246,7 +246,7 @@ pub fn build_connect_card(ctx: EmojiCtx) -> RichCard {
         "{key} <b>{hdr}</b>\n\n\
          <blockquote>{bolt} Choose how you want to connect an assistant userbot:\n\n\
          {doc} <b>Add Manually</b> — Paste an existing Pyrogram v2 string session.\n\
-         {phone} <b>Add by Number</b> — Sign in via Phone + OTP (+ 2FA) using <code>tgtools.dpdns.org</code> to generate &amp; connect automatically.</blockquote>\n\
+         {phone} <b>Add by Number</b> — Built-in MTProto sign-in (Phone + OTP + 2FA) directly inside the bot.</blockquote>\n\
          <i>{shield} Owner-only · Private DM only · Sensitive messages are auto-deleted.</i>",
         key = ctx.icon("KEY"),
         hdr = small_caps("CONNECT ASSISTANT"),

@@ -81,6 +81,25 @@ pub fn decode_pyrogram_session(session_str: &str) -> Result<DecodedSession, Sess
     Err(SessionError::InvalidLength(raw.len()))
 }
 
+/// Encode raw MTProto credentials into a standard Pyrogram v2 URL-safe Base64 string session.
+pub fn encode_pyrogram_v2_session(
+    dc_id: u8,
+    api_id: u32,
+    test_mode: bool,
+    auth_key: &[u8; 256],
+    user_id: u64,
+    is_bot: bool,
+) -> String {
+    let mut raw = Vec::with_capacity(271);
+    raw.push(dc_id);
+    raw.extend_from_slice(&api_id.to_be_bytes());
+    raw.push(u8::from(test_mode));
+    raw.extend_from_slice(auth_key);
+    raw.extend_from_slice(&user_id.to_be_bytes());
+    raw.push(u8::from(is_bot));
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
 pub fn default_dc_addr(dc_id: u8) -> &'static str {
     match dc_id {
         1 => "149.154.175.53:443",
@@ -112,6 +131,22 @@ mod tests {
         assert_eq!(decoded.user_id, 987654321);
         assert_eq!(decoded.auth_key[0], 0xAB);
         assert!(!decoded.is_bot);
+    }
+
+    #[test]
+    fn roundtrips_pyrogram_v2_encode_decode() {
+        let mut key = [0u8; 256];
+        key[0] = 0x11;
+        key[255] = 0xEE;
+        let encoded = encode_pyrogram_v2_session(5, 38674666, false, &key, 6356015122, false);
+        let decoded = decode_pyrogram_session(&encoded).unwrap();
+        assert_eq!(decoded.dc_id, 5);
+        assert_eq!(decoded.api_id, 38674666);
+        assert_eq!(decoded.user_id, 6356015122);
+        assert_eq!(decoded.auth_key[0], 0x11);
+        assert_eq!(decoded.auth_key[255], 0xEE);
+        assert!(!decoded.is_bot);
+        assert!(!decoded.test_mode);
     }
 
     #[test]
