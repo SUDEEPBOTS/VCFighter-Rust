@@ -1,9 +1,10 @@
 //! Multi-assistant Ferogram MTProto pool with DC fast-flow selection,
-//! burst-safe update drain (`update_queue_capacity(2048)`), and live RTT telemetry.
+//! hot add/remove, burst-safe update drain (`update_queue_capacity(2048)`),
+//! and live RTT telemetry.
 
 use crate::session::{decode_pyrogram_session, default_dc_addr, DecodedSession};
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -21,6 +22,7 @@ pub struct AssistantInfo {
     pub index: usize,
     pub dc_id: u8,
     pub addr: String,
+    pub session_string: String,
     pub user_id: AtomicU64,
     pub healthy: AtomicBool,
     pub rtt_ms: AtomicU64,
@@ -28,6 +30,7 @@ pub struct AssistantInfo {
 
 #[derive(Clone)]
 pub struct AssistantPool {
+    next_index: Arc<AtomicUsize>,
     infos: Arc<DashMap<usize, Arc<AssistantInfo>>>,
     clients: Arc<DashMap<usize, ferogram::Client>>,
     shutdowns: Arc<DashMap<usize, ferogram::ShutdownToken>>,
@@ -36,6 +39,7 @@ pub struct AssistantPool {
 impl AssistantPool {
     pub fn new() -> Self {
         Self {
+            next_index: Arc::new(AtomicUsize::new(1)),
             infos: Arc::new(DashMap::new()),
             clients: Arc::new(DashMap::new()),
             shutdowns: Arc::new(DashMap::new()),
@@ -49,31 +53,60 @@ impl AssistantPool {
         api_hash: &str,
     ) -> usize {
         let mut connected = 0usize;
-        for (i, sess_str) in sessions.iter().enumerate() {
-            let idx = i + 1;
-            match decode_pyrogram_session(sess_str) {
-                Ok(decoded) => {
-                    if self
-                        .connect_one(idx, decoded, api_id, api_hash)
-                        .await
-                    {
-                        connected += 1;
-                    }
-                }
-                Err(e) => warn!("Assistant #{idx} invalid session: {e}"),
+        for sess_str in sessions {
+            if self.add_session(sess_str, api_id, api_hash).await.is_ok() {
+                connected += 1;
             }
         }
         info!("Assistant pool ready: {connected}/{} connected", sessions.len());
         connected
     }
 
+    /// Decode, connect, verify with `get_me()`, and register a new assistant session at runtime.
+    pub async fn add_session(
+        &self,
+        session_str: &str,
+        api_id: i32,
+        api_hash: &str,
+    ) -> anyhow::Result<(usize, u64, u8, u64)> {
+        let decoded = decode_pyrogram_session(session_str)?;
+        // Prevent duplicate user_id connections.
+        for e in self.infos.iter() {
+            if e.user_id.load(Ordering::Relaxed) == decoded.user_id && decoded.user_id != 0 {
+                return Err(anyhow::anyhow!(
+                    "Assistant user_id {} is already connected as #{}",
+                    decoded.user_id,
+                    e.index
+                ));
+            }
+        }
+        let idx = self.next_index.fetch_add(1, Ordering::Relaxed);
+        match self
+            .connect_one(idx, session_str.trim(), decoded, api_id, api_hash)
+            .await
+        {
+            Some((uid, dc_id, rtt)) => Ok((idx, uid, dc_id, rtt)),
+            None => Err(anyhow::anyhow!("Failed to connect/authorize assistant session")),
+        }
+    }
+
+    /// Disconnect and remove an assistant by its pool index, returning its session string if present.
+    pub fn remove_index(&self, index: usize) -> Option<String> {
+        if let Some((_, sh)) = self.shutdowns.remove(&index) {
+            sh.cancel();
+        }
+        self.clients.remove(&index);
+        self.infos.remove(&index).map(|(_, info)| info.session_string.clone())
+    }
+
     async fn connect_one(
         &self,
         index: usize,
+        session_string: &str,
         decoded: DecodedSession,
         api_id: i32,
         api_hash: &str,
-    ) -> bool {
+    ) -> Option<(u64, u8, u64)> {
         let effective_api_id = if decoded.api_id > 0 {
             decoded.api_id as i32
         } else {
@@ -137,7 +170,7 @@ impl AssistantPool {
             else {
                 warn!("Assistant #{index} failed get_me() — session may be revoked");
                 shutdown.cancel();
-                return false;
+                return None;
             };
 
             let drain_client = client.clone();
@@ -146,11 +179,13 @@ impl AssistantPool {
                 while stream.next().await.is_some() {}
             });
 
+            let uid = me.id.max(0) as u64;
             let info = Arc::new(AssistantInfo {
                 index,
                 dc_id: decoded.dc_id,
                 addr: (*addr).to_string(),
-                user_id: AtomicU64::new(me.id.max(0) as u64),
+                session_string: session_string.to_string(),
+                user_id: AtomicU64::new(uid),
                 healthy: AtomicBool::new(true),
                 rtt_ms: AtomicU64::new(rtt),
             });
@@ -159,11 +194,11 @@ impl AssistantPool {
             self.shutdowns.insert(index, shutdown);
             info!(
                 "Assistant #{index} online (DC {}, id={}, rtt={}ms via {})",
-                decoded.dc_id, me.id, rtt, addr
+                decoded.dc_id, uid, rtt, addr
             );
-            return true;
+            return Some((uid, decoded.dc_id, rtt));
         }
-        false
+        None
     }
 
     pub fn client(&self, index: usize) -> Option<ferogram::Client> {

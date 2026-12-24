@@ -1,7 +1,11 @@
 //! Native Telegram Voice Chat engine built on `ntgcalls` (4.0.0-beta07) + `ferogram`.
 //!
-//! Uses a single persistent `LocalSet` thread per assistant (`NTgCalls` is `!Send`),
-//! caches `InputGroupCall` in RAM, and streams DSP-processed audio files cleanly.
+//! Fixes applied over v0.1.0:
+//! - Multi-assistant tracking keyed by `(chat_id, assistant_index)` so every connected
+//!   userbot stops/leaves cleanly (no orphaned streams).
+//! - Tracks joined WebRTC sessions so `play_file` never double-joins an active call.
+//! - Automatic loop replay via `ntgcalls::on_stream_end` broadcast events.
+//! - Cleans up generated `*_filtered.ogg` temp files when stopping (never deletes source).
 
 use crate::config::DspSettings;
 use crate::db::Db;
@@ -10,7 +14,7 @@ use crate::userbot::AssistantPool;
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use ferogram_tl_types as tl;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -25,7 +29,8 @@ pub fn ntg_chat_id(chat_id: i64) -> i64 {
 pub struct ActiveStream {
     pub chat_id: i64,
     pub assistant_index: usize,
-    pub file_path: String,
+    pub source_path: PathBuf,
+    pub filtered_path: Option<PathBuf>,
     pub is_video: bool,
     pub loop_enabled: bool,
 }
@@ -34,7 +39,10 @@ pub struct ActiveStream {
 pub struct VoiceEngine {
     db: Db,
     pool: AssistantPool,
-    active: Arc<DashMap<i64, ActiveStream>>,
+    /// Keyed by `(chat_id, assistant_index)` for accurate multi-client tracking.
+    active: Arc<DashMap<(i64, usize), ActiveStream>>,
+    /// Tracks `(chat_id, assistant_index)` where WebRTC join already succeeded.
+    joined: Arc<DashMap<(i64, usize), ()>>,
     call_cache: Arc<DashMap<i64, tl::enums::InputGroupCall>>,
     #[cfg(feature = "voice-native")]
     handles: Arc<DashMap<usize, native::NtgHandle>>,
@@ -46,6 +54,7 @@ impl VoiceEngine {
             db,
             pool,
             active: Arc::new(DashMap::new()),
+            joined: Arc::new(DashMap::new()),
             call_cache: Arc::new(DashMap::new()),
             #[cfg(feature = "voice-native")]
             handles: Arc::new(DashMap::new()),
@@ -65,8 +74,12 @@ impl VoiceEngine {
         if indices.is_empty() {
             return Err(anyhow!("No assistant sessions connected"));
         }
-        let mut joined = 0usize;
+        let mut count = 0usize;
         for idx in indices {
+            if self.joined.contains_key(&(chat_id, idx)) {
+                count += 1;
+                continue;
+            }
             let Some(client) = self.pool.client(idx) else {
                 continue;
             };
@@ -78,17 +91,8 @@ impl VoiceEngine {
                         let handle = self.ensure_handle(idx);
                         match native::join_empty(&client, &handle, chat_id, &call).await {
                             Ok(()) => {
-                                joined += 1;
-                                self.active.insert(
-                                    chat_id,
-                                    ActiveStream {
-                                        chat_id,
-                                        assistant_index: idx,
-                                        file_path: String::new(),
-                                        is_video: false,
-                                        loop_enabled: false,
-                                    },
-                                );
+                                self.joined.insert((chat_id, idx), ());
+                                count += 1;
                             }
                             Err(e) => warn!("Assistant #{idx} join failed in {chat_id}: {e}"),
                         }
@@ -96,16 +100,17 @@ impl VoiceEngine {
                     #[cfg(not(feature = "voice-native"))]
                     {
                         let _ = call;
-                        joined += 1;
+                        self.joined.insert((chat_id, idx), ());
+                        count += 1;
                     }
                 }
                 Err(e) => warn!("Resolve group call failed for {chat_id} via #{idx}: {e}"),
             }
         }
-        if joined == 0 {
+        if count == 0 {
             return Err(anyhow!("No assistant could join voice chat {chat_id}"));
         }
-        Ok(joined)
+        Ok(count)
     }
 
     pub async fn play_file(
@@ -117,6 +122,11 @@ impl VoiceEngine {
         loop_enabled: bool,
     ) -> Result<usize> {
         let processed = apply_ffmpeg_filters(file_path, dsp).await;
+        let filtered_path = if processed != file_path {
+            Some(processed.clone())
+        } else {
+            None
+        };
         let path_str = processed.to_string_lossy().to_string();
         let indices = self.pool.all_indices();
         if indices.is_empty() {
@@ -142,31 +152,60 @@ impl VoiceEngine {
                 },
             };
 
+            let already_joined = self.joined.contains_key(&(chat_id, idx));
             #[cfg(feature = "voice-native")]
             {
                 let handle = self.ensure_handle(idx);
-                match native::play_media(&client, &handle, chat_id, &call, &path_str, is_video).await
-                {
+                let res = native::play_media(
+                    &client,
+                    &handle,
+                    chat_id,
+                    &call,
+                    &path_str,
+                    is_video,
+                    already_joined,
+                )
+                .await;
+                match res {
                     Ok(()) => {
+                        self.joined.insert((chat_id, idx), ());
                         started += 1;
                         self.active.insert(
-                            chat_id,
+                            (chat_id, idx),
                             ActiveStream {
                                 chat_id,
                                 assistant_index: idx,
-                                file_path: path_str.clone(),
+                                source_path: file_path.to_path_buf(),
+                                filtered_path: filtered_path.clone(),
                                 is_video,
                                 loop_enabled,
                             },
                         );
-                        info!("VoiceEngine streaming {path_str} in {chat_id} via #{idx}");
+                        info!(
+                            "VoiceEngine streaming {path_str} in {chat_id} via #{idx} (loop={loop_enabled})"
+                        );
                     }
-                    Err(e) => warn!("play_media failed ({chat_id}, #{idx}): {e}"),
+                    Err(e) => {
+                        self.joined.remove(&(chat_id, idx));
+                        warn!("play_media failed ({chat_id}, #{idx}): {e}");
+                    }
                 }
             }
             #[cfg(not(feature = "voice-native"))]
             {
-                let _ = (&call, &path_str, is_video, loop_enabled);
+                let _ = (&call, &path_str, is_video, already_joined);
+                self.joined.insert((chat_id, idx), ());
+                self.active.insert(
+                    (chat_id, idx),
+                    ActiveStream {
+                        chat_id,
+                        assistant_index: idx,
+                        source_path: file_path.to_path_buf(),
+                        filtered_path: filtered_path.clone(),
+                        is_video,
+                        loop_enabled,
+                    },
+                );
                 started += 1;
             }
         }
@@ -177,33 +216,68 @@ impl VoiceEngine {
     }
 
     pub async fn stop_all(&self, chat_id: Option<i64>) -> usize {
-        let targets: Vec<i64> = match chat_id {
-            Some(c) => vec![c],
-            None => self.active.iter().map(|e| *e.key()).collect(),
-        };
+        let keys: Vec<(i64, usize)> = self
+            .active
+            .iter()
+            .filter(|e| chat_id.map_or(true, |c| e.key().0 == c))
+            .map(|e| *e.key())
+            .collect();
         let mut stopped = 0usize;
-        for cid in targets {
-            if let Some((_, st)) = self.active.remove(&cid) {
+        let mut to_delete: Vec<PathBuf> = Vec::new();
+        for key in keys {
+            if let Some((_, st)) = self.active.remove(&key) {
                 #[cfg(feature = "voice-native")]
                 if let Some(h) = self.handles.get(&st.assistant_index) {
-                    let _ = h.stop(ntg_chat_id(cid)).await;
+                    let _ = h.stop(ntg_chat_id(st.chat_id)).await;
                 }
+                self.joined.remove(&key);
                 if let Some(client) = self.pool.client(st.assistant_index) {
-                    if let Some(call) = self.call_cache.get(&cid).map(|c| c.clone()) {
+                    if let Some(call) = self.call_cache.get(&st.chat_id).map(|c| c.clone()) {
                         let _ = client
                             .invoke(&tl::functions::phone::LeaveGroupCall { call, source: 0 })
                             .await;
                     }
                 }
+                if let Some(fp) = st.filtered_path {
+                    to_delete.push(fp);
+                }
                 stopped += 1;
             }
+        }
+        // Clean up orphan filtered temp files without removing user sources.
+        to_delete.sort();
+        to_delete.dedup();
+        for p in to_delete {
+            let _ = tokio::fs::remove_file(p).await;
         }
         stopped
     }
 
     pub async fn leave_chat(&self, chat_id: i64) -> usize {
+        let stopped = self.stop_all(Some(chat_id)).await;
+        // Also clear any joined-but-idle assistant entries for this chat.
+        let idle_keys: Vec<(i64, usize)> = self
+            .joined
+            .iter()
+            .filter(|e| e.key().0 == chat_id)
+            .map(|e| *e.key())
+            .collect();
+        for key in idle_keys {
+            self.joined.remove(&key);
+            #[cfg(feature = "voice-native")]
+            if let Some(h) = self.handles.get(&key.1) {
+                let _ = h.stop(ntg_chat_id(chat_id)).await;
+            }
+        }
         self.call_cache.remove(&chat_id);
-        self.stop_all(Some(chat_id)).await
+        stopped
+    }
+
+    /// Update `loop_enabled` flag on all currently active streams.
+    pub fn set_active_loop(&self, enabled: bool) {
+        for mut e in self.active.iter_mut() {
+            e.loop_enabled = enabled;
+        }
     }
 
     async fn resolve_group_call(
@@ -254,6 +328,26 @@ impl VoiceEngine {
             return h.clone();
         }
         let h = native::NtgHandle::spawn();
+        let mut rx = h.subscribe_ended();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Ok(chat_id) = rx.recv().await {
+                if let Some(st) = engine.active.get(&(chat_id, index)).map(|v| v.clone()) {
+                    if st.loop_enabled {
+                        info!("Auto-looping stream in {chat_id} via #{index}");
+                        let dsp = engine.db.dsp().await;
+                        if let Err(e) = engine
+                            .play_file(chat_id, &st.source_path, &dsp, st.is_video, true)
+                            .await
+                        {
+                            warn!("Auto-loop failed in {chat_id}: {e}");
+                        }
+                    } else {
+                        engine.active.remove(&(chat_id, index));
+                    }
+                }
+            }
+        });
         self.handles.insert(index, h.clone());
         h
     }
@@ -271,7 +365,7 @@ mod native {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{broadcast, mpsc, oneshot};
 
     enum Cmd {
         CreateCall(i64, oneshot::Sender<Result<String>>),
@@ -284,6 +378,7 @@ mod native {
     pub struct NtgHandle {
         tx: mpsc::UnboundedSender<Cmd>,
         pending: Arc<DashMap<i64, oneshot::Sender<std::result::Result<(), String>>>>,
+        ended_tx: broadcast::Sender<i64>,
     }
 
     impl NtgHandle {
@@ -291,7 +386,9 @@ mod native {
             let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
             let pending: Arc<DashMap<i64, oneshot::Sender<std::result::Result<(), String>>>> =
                 Arc::new(DashMap::new());
+            let (ended_tx, _) = broadcast::channel::<i64>(64);
             let pending_cb = Arc::clone(&pending);
+            let ended_cb = ended_tx.clone();
             std::thread::Builder::new()
                 .name("vcf-ntg".to_string())
                 .spawn(move || {
@@ -317,6 +414,9 @@ mod native {
                             }
                             ConnectionState::Connecting => {}
                         });
+                        ntg.on_stream_end(move |id, _stream_type, _device| {
+                            let _ = ended_cb.send(id);
+                        });
                         let ntg = Rc::new(ntg);
                         while let Some(cmd) = rx.recv().await {
                             let n = Rc::clone(&ntg);
@@ -340,7 +440,15 @@ mod native {
                     });
                 })
                 .expect("spawn ntgcalls thread");
-            Self { tx, pending }
+            Self {
+                tx,
+                pending,
+                ended_tx,
+            }
+        }
+
+        pub fn subscribe_ended(&self) -> broadcast::Receiver<i64> {
+            self.ended_tx.subscribe()
         }
 
         pub async fn create_call(&self, id: i64) -> Result<String> {
@@ -416,8 +524,11 @@ mod native {
         call: &tl::enums::InputGroupCall,
         path: &str,
         is_video: bool,
+        already_joined: bool,
     ) -> Result<()> {
-        let _ = join_empty(client, handle, chat_id, call).await;
+        if !already_joined {
+            join_empty(client, handle, chat_id, call).await?;
+        }
         let audio = AudioDescription {
             media_source: MediaSource::File,
             sample_rate: 48_000,

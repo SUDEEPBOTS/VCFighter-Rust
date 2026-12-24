@@ -4,39 +4,31 @@
 
 **High-performance Telegram Multi-Client Voice Chat & Real-Time Audio DSP Engine — rewritten in Rust.**
 
-[![Rust](https://img.shields.io/badge/Rust-2021_Edition-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Tokio](https://img.shields.io/badge/Runtime-Tokio_Async-1f2937?style=for-the-badge)](https://tokio.rs/)
-[![Ferogram](https://img.shields.io/badge/MTProto-Ferogram-0284c7?style=for-the-badge)](https://crates.io/crates/ferogram)
-[![NTgCalls](https://img.shields.io/badge/WebRTC-NTgCalls-ea580c?style=for-the-badge)](https://crates.io/crates/ntgcalls)
-[![MongoDB](https://img.shields.io/badge/Database-MongoDB-16a34a?style=for-the-badge&logo=mongodb&logoColor=white)](https://www.mongodb.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-eab308?style=for-the-badge)](LICENSE)
+[![CI](https://github.com/SUDEEPBOTS/VCFighter-Rust/actions/workflows/ci.yml/badge.svg)](https://github.com/SUDEEPBOTS/VCFighter-Rust/actions/workflows/ci.yml)
+[![Docker Build](https://github.com/SUDEEPBOTS/VCFighter-Rust/actions/workflows/docker.yml/badge.svg)](https://github.com/SUDEEPBOTS/VCFighter-Rust/actions/workflows/docker.yml)
+[![Rust](https://img.shields.io/badge/Rust-2021_Edition-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Ferogram](https://img.shields.io/badge/MTProto-Ferogram_0.6-0284c7?style=flat-square)](https://crates.io/crates/ferogram)
+[![NTgCalls](https://img.shields.io/badge/WebRTC-NTgCalls_4.0-ea580c?style=flat-square)](https://crates.io/crates/ntgcalls)
+[![License: MIT](https://img.shields.io/badge/License-MIT-eab308?style=flat-square)](LICENSE)
 
-> **Status:** Active rewrite from [SUDEEPBOTS/VCFIGHTER](https://github.com/SUDEEPBOTS/VCFIGHTER) (Python / Pyrogram / PyTgCalls) to native Rust.
+> Rewritten from [SUDEEPBOTS/VCFIGHTER](https://github.com/SUDEEPBOTS/VCFIGHTER) (Python / Pyrogram / PyTgCalls) into a single compiled native Rust binary.
 
 </div>
 
 ---
 
-## Overview
+## Highlights
 
-**VCFighter-Rust** is a lightweight, low-latency, multi-client Telegram Voice Chat engine built with native Rust MTProto (`ferogram`), WebRTC media streaming (`ntgcalls`), async concurrency (`tokio`), and real-time in-memory audio DSP.
-
-The original Python implementation writes filtered audio to disk (`*_filtered.ogg`) via FFmpeg subprocesses and carries Pyrogram + Python runtime overhead per client. This rewrite replaces that architecture with a single compiled binary, shared Tokio runtime, cached MTProto/group-call state, and streaming DSP processing.
-
----
-
-## Why Rust vs Python?
-
-| Area | Legacy Python ([VCFIGHTER](https://github.com/SUDEEPBOTS/VCFIGHTER)) | VCFighter-Rust |
-| :--- | :--- | :--- |
-| **Runtime & Memory** | Python + Pyrogram + PyTgCalls per client | Single native binary on shared Tokio runtime |
-| **Concurrency** | GIL + Python event loop | Lock-free async tasks (`DashMap`, `tokio`) |
-| **Voice Signaling** | PyTgCalls wrapper | Direct `ferogram` MTProto + `ntgcalls` WebRTC |
-| **Audio DSP Pipeline** | Disk temp file (`ffmpeg ... out_filtered.ogg`) + wait | In-memory PCM streaming / native DSP filters |
-| **DC Routing & Latency** | Standard reconnect | Fastest DC flow selection + cached `access_hash` |
-| **Deployment** | Python venv + native wheels | Static/slim container binary |
-
-*(Note: Telegram server-side call limits such as `JoinGroupCall` RPC processing, DTLS handshake, and flood-waits are platform bounds and remain constant across languages.)*
+- **Single Native Binary:** Shared `tokio` runtime, zero GIL, low RAM overhead across multi-assistant pools.
+- **Adaptive 3-Pack Premium Emoji UI:** Verified custom emojis from **Musiciconis**, **StatusPackNew**, and **SoLo_HaMiD**.
+  - Telegram **Premium** users automatically see `<tg-emoji>` custom emojis and `icon_custom_emoji_id` buttons.
+  - **Standard** users automatically receive crisp Unicode emojis.
+  - Toggle anytime with `/emoji auto|premium|standard` with automatic plain-Unicode fallback if rejected by Telegram.
+- **Bot API 9.4+ Styled Buttons:** Interactive cards with `primary`, `success`, and `danger` colored inline buttons, small-caps typography, and expandable blockquotes.
+- **Real-Time In-Memory Audio DSP:** Pure Rust `PcmDsp` (volume, low-shelf bass EQ, compressor, `-0.5 dB` limiter, echo, pitch shift) + FFmpeg filter bridge with temp-file cleanup.
+- **Multi-Client Voice Engine:** `ntgcalls` WebRTC engine with `(chat_id, assistant_index)` stream tracking, no double-joins, `access_hash` persistence, and auto-loop replay via `on_stream_end`.
+- **Hot Session Management:** Add or remove Pyrogram v2 assistant sessions at runtime via `/addub` (DM-only, auto-deleted in groups) and `/delub`.
+- **Health & Telemetry:** Built-in `axum` `/health` endpoint and `/stats` / `/ping` live dashboard.
 
 ---
 
@@ -45,14 +37,16 @@ The original Python implementation writes filtered audio to disk (`*_filtered.og
 ```mermaid
 flowchart LR
     TG["Telegram MTProto (DC1–DC5)"]
-    BOT["Bot Dispatcher (ferogram)"]
-    POOL["Multi-Assistant Pool (ferogram)"]
-    RTC["DirectVcEngine (ntgcalls / WebRTC)"]
-    DSP["Audio DSP Pipeline (In-Memory PCM / FFmpeg)"]
-    DB["MongoDB (Settings, Sudo, Sessions, Cache)"]
+    BOT["Bot Dispatcher (ferogram, 4096 queue)"]
+    POOL["Multi-Assistant Pool (ferogram, 2048 queue)"]
+    RTC["VoiceEngine (ntgcalls / WebRTC)"]
+    DSP["Audio DSP (In-Memory PCM + FFmpeg)"]
+    UI["Rich UI + Adaptive 3-Pack Emoji"]
+    DB["MongoDB + RAM Caches"]
 
     TG <--> BOT
     TG <--> POOL
+    BOT --> UI
     BOT --> DB
     BOT --> POOL
     POOL <--> RTC
@@ -60,86 +54,89 @@ flowchart LR
     DB --> DSP
 ```
 
-### Core Goals
-- **Fast Multi-Client Pool:** Manage multiple authorized assistant sessions over native `ferogram` with fast DC endpoint selection and generous update queues to absorb bursts.
-- **Zero-Wait Prejoin:** Optimistic `phone.JoinGroupCall` + `access_hash` persistence in MongoDB for instant voice-chat joins.
-- **Real-Time Audio DSP:** Low-latency gain, bass boost, pitch shift, compressor, limiter, and echo controls — eliminating unnecessary disk round-trips.
-- **Persistent Control Plane:** MongoDB-backed settings, sudo authorization, and inline interactive configuration panels.
-- **Clean Observability:** Structured `tracing` logs, latency breakdowns, and built-in `/health` endpoint.
-
 ---
 
-## Planned Audio DSP Controls
+## Commands
 
-| Filter | Description |
-| :--- | :--- |
-| **Volume / Gain** | Adjustable output gain multiplier |
-| **Bass EQ** | Low-frequency shelf / boost (`dB`) |
-| **Compressor** | Dynamic range compression |
-| **Limiter** | Peak ceiling protection (`-0.5 dB`) |
-| **Pitch Profiles** | `normal`, low-pitch, and high-pitch resampling |
-| **Echo / Reverb** | Configurable delay & decay |
-
----
-
-## Planned Commands
-
-| Command | Scope | Description |
-| :--- | :--- | :--- |
-| `/start` | All | Bot status and quick overview |
-| `/help` | All | Command reference |
-| `/join <chat_id>` | Sudo / Owner | Connect configured assistants to a voice chat |
-| `/leave <chat_id>` | Sudo / Owner | Disconnect assistants from an active voice chat |
-| `/stop` | Sudo / Owner | Stop active stream and clear temporary state |
-| `/config` | Sudo / Owner | Interactive inline DSP & stream settings panel |
-| `/dm` | Sudo / Owner | Toggle DM voice-note forwarding mode |
-| `/auto` | Sudo / Owner | Toggle live voice-capture / loopback mode *(pending `ntgcalls` capture verification)* |
-| `/userbots` | Owner | Inspect connected assistant status and DC RTT |
-| `/sudo` | Owner | Manage authorized sudo users |
-
----
-
-## Environment Variables
-
-Store all secrets strictly in `.env` (never commit real credentials or string sessions to git).
-
-| Variable | Required | Description |
+### Voice & Streaming
+| Command | Access | Description |
 | :--- | :---: | :--- |
-| `API_ID` | **Yes** | Telegram API ID from [my.telegram.org](https://my.telegram.org) |
-| `API_HASH` | **Yes** | Telegram API Hash from [my.telegram.org](https://my.telegram.org) |
-| `BOT_TOKEN` | **Yes** | Bot token from [@BotFather](https://t.me/BotFather) |
-| `MONGO_URI` | **Yes** | MongoDB connection string |
-| `OWNER_ID` | **Yes** | Primary owner Telegram user ID |
-| `STARTUP_SESSIONS` | Optional | Comma-separated assistant session strings |
-| `SUDO_USERS` | Optional | Comma-separated authorized sudo user IDs |
-| `LOG_CHANNEL` | Optional | Log group/channel ID (`-100...`) |
-| `DEFAULT_MODE` | Optional | Default trigger mode (`dm` or `auto`) |
-| `PORT` | Optional | HTTP health server port (default: `8080`) |
+| `/join [chat_id]` | Sudo / Owner | Connect configured assistants to a voice chat |
+| `/leave [chat_id]` | Sudo / Owner | Disconnect assistants from an active voice chat |
+| `/stop` | Sudo / Owner | Stop all active streams and clean up temp files |
+| `/loop <on\|off>` | Sudo / Owner | Toggle continuous stream replay |
+| `/dm` / `/auto` | Sudo / Owner | Switch between DM voice-note and Auto mode |
+
+### Audio DSP & Presets
+| Command | Access | Description |
+| :--- | :---: | :--- |
+| `/dsp` | Sudo / Owner | Open interactive DSP Studio panel |
+| `/preset <clean\|bass\|max\|deep\|high>` | Sudo / Owner | Apply a preset DSP profile immediately |
+| `/vol <0.1-50>` | Sudo / Owner | Set output gain multiplier |
+| `/bass <0-40>` | Sudo / Owner | Set low-shelf bass boost (`dB`) |
+| `/pitch <normal\|demon\|chipmunk>` | Sudo / Owner | Set pitch shift profile |
+
+### UI, Telemetry & Admin
+| Command | Access | Description |
+| :--- | :---: | :--- |
+| `/start` | All | Rich start card with live engine status |
+| `/help` | All | Expandable command reference |
+| `/config` / `/settings` | Sudo / Owner | Full interactive Control Center |
+| `/emoji <auto\|premium\|standard>` | Sudo / Owner | Adaptive Premium emoji rendering mode |
+| `/ping` / `/stats` | All | Bot RTT, DB ping, RAM, uptime, emoji pack counts |
+| `/id` | All | Show User ID, Chat ID & detected Premium badge |
+| `/targets` | Sudo / Owner | List saved target voice chats |
+| `/userbots` | Owner | Inspect connected assistant pool and DC RTT |
+| `/addub <session>` | Owner (DM) | Hot-add a Pyrogram v2 assistant session |
+| `/delub <index>` | Owner | Disconnect and remove an assistant session |
+| `/addsudo` / `/delsudo` / `/sudolist` | Owner | Manage sudo authorization |
+
+---
+
+## Quick Start
+
+### 1. Configure `.env`
+```bash
+cp .env.example .env
+# Fill in API_ID, API_HASH, BOT_TOKEN, MONGO_URI, OWNER_ID
+```
+
+### 2. Run with Docker
+```bash
+docker build -t vcfighter-rust .
+docker run --env-file .env -p 8080:8080 vcfighter-rust
+```
+
+### 3. Run Locally with Cargo
+```bash
+cargo test --no-default-features
+cargo run --release
+```
+
+Health check: `GET http://localhost:8080/health`
 
 ---
 
 ## Roadmap
 
-- [x] Initialize repository, metadata, and architecture specification
-- [ ] Verify `ntgcalls` Rust bindings for live audio capture / loopback support
-- [ ] Scaffold Cargo workspace (`config`, `db`, `bot`, `userbot`, `voice`, `dsp`, `web`)
-- [ ] Port MongoDB store (settings, sudo list, assistant sessions, cached `access_hash`)
-- [ ] Port `ferogram` bot dispatcher + multi-assistant pool with DC5 fast-flow
-- [ ] Integrate `ntgcalls` WebRTC engine + streaming audio DSP pipeline
-- [ ] Port interactive inline `/config` & `/settings` control panels
-- [ ] Add `Dockerfile`, CI workflow, and benchmark comparison vs Python version
+- [x] Repository setup, metadata, governance docs, and MIT license
+- [x] Cargo project scaffold + `Dockerfile` + `railway.toml` + GitHub Actions CI & Docker CI
+- [x] MongoDB persistence layer with hydrated in-memory caches
+- [x] Native `ferogram` bot dispatcher & multi-assistant pool (DC5 fast-flow, hot `/addub` & `/delub`)
+- [x] `ntgcalls` WebRTC voice engine with multi-client tracking and auto-loop replay
+- [x] In-memory PCM Audio DSP + FFmpeg filter bridge + presets (`/preset`, `/vol`, `/bass`, `/pitch`)
+- [x] Adaptive 3-pack Premium emoji UI (`Musiciconis`, `StatusPackNew`, `SoLo_HaMiD`) + Bot API 9.4+ colored buttons
+- [ ] Live `/auto` audio capture loopback via `ntgcalls` frame callback
+- [ ] Bot MTProto session persistence in MongoDB
+- [ ] Benchmark report vs legacy Python implementation
 
 ---
 
-## Related Projects
+## Contributing & Security
 
-- **[SUDEEPBOTS/VCFIGHTER](https://github.com/SUDEEPBOTS/VCFIGHTER)** — Original Python implementation (Pyrogram v2 + PyTgCalls)
-
-## Security & Responsible Use
-
-- Never commit `.env` files, bot tokens, MongoDB URIs, or Telegram session strings.
-- Use this engine responsibly and in compliance with Telegram's Terms of Service and group administrator permissions.
-- To report security issues, please open a private report or contact the maintainer directly.
+- Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before opening a PR.
+- Report security issues privately as described in [SECURITY.md](SECURITY.md).
+- See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## License
 

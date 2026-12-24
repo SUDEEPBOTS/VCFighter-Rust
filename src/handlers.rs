@@ -1,7 +1,8 @@
 //! Command router, inline panel callback controller, and adaptive Premium emoji resolver.
 
 use crate::bot_api::BotApi;
-use crate::config::{EmojiMode, StreamMode};
+use crate::config::{DspSettings, EmojiMode, PitchMode, StreamMode};
+use crate::db::{unix_now, UserbotRecord};
 use crate::state::AppState;
 use crate::ui::emoji::{escape_html, EmojiCtx};
 use crate::ui::rich::{
@@ -17,8 +18,10 @@ use std::time::{Duration, Instant};
 use sysinfo::{Pid, System};
 use tracing::{info, warn};
 
-/// Cached `(is_premium, display_name)` keyed by Telegram `user_id`.
-static USER_CACHE: Lazy<DashMap<i64, (bool, String)>> = Lazy::new(DashMap::new);
+const USER_CACHE_TTL: Duration = Duration::from_secs(600);
+
+/// Cached `(is_premium, display_name, fetched_at)` keyed by Telegram `user_id`.
+static USER_CACHE: Lazy<DashMap<i64, (bool, String, Instant)>> = Lazy::new(DashMap::new);
 
 pub fn peer_to_bot_api_id(peer: &tl::enums::Peer) -> i64 {
     match peer {
@@ -28,10 +31,14 @@ pub fn peer_to_bot_api_id(peer: &tl::enums::Peer) -> i64 {
     }
 }
 
-/// Resolve `(is_premium, first_name)` via MTProto and cache in RAM.
+/// Resolve `(is_premium, first_name)` via MTProto and cache in RAM with a 10-minute TTL
+/// so changes to a user's Telegram Premium status take effect automatically.
 pub async fn resolve_user_meta(client: &ferogram::Client, user_id: i64) -> (bool, String) {
     if let Some(cached) = USER_CACHE.get(&user_id) {
-        return cached.value().clone();
+        let (prem, name, at) = cached.value();
+        if at.elapsed() < USER_CACHE_TTL {
+            return (*prem, name.clone());
+        }
     }
     if user_id > 0 {
         if let Ok(Ok(mut list)) = tokio::time::timeout(
@@ -48,7 +55,7 @@ pub async fn resolve_user_meta(client: &ferogram::Client, user_id: i64) -> (bool
                             .clone()
                             .unwrap_or_else(|| format!("User {user_id}")),
                     );
-                    USER_CACHE.insert(user_id, meta.clone());
+                    USER_CACHE.insert(user_id, (meta.0, meta.1.clone(), Instant::now()));
                     return meta;
                 }
             }
@@ -76,7 +83,7 @@ pub async fn handle_new_message(
     };
     let chat_id = peer_to_bot_api_id(peer);
 
-    // Seed live InputGroupCall when a voice chat starts.
+    // Seed live InputGroupCall when a voice chat starts, clean up when it ends.
     if let Some(tl::enums::MessageAction::GroupCall(gc)) = raw_msg.action() {
         if gc.duration.is_none() {
             state.voice.seed_group_call(chat_id, gc.call.clone());
@@ -151,23 +158,29 @@ pub async fn handle_new_message(
                     .send_text(
                         chat_id,
                         Some(msg_id),
-                        &format!("{} Download failed: <code>{}</code>", ctx.icon("CLOSE"), escape_html(&e.to_string())),
+                        &format!(
+                            "{} Download failed: <code>{}</code>",
+                            ctx.icon("CLOSE"),
+                            escape_html(&e.to_string())
+                        ),
                         ctx,
                     )
                     .await;
                 return;
             }
             let dsp = state.db.dsp().await;
-            match state.voice.play_file(target, &dest, &dsp, false, false).await {
+            let loop_on = settings.call.loop_enabled;
+            match state.voice.play_file(target, &dest, &dsp, false, loop_on).await {
                 Ok(n) => {
                     bot_api
                         .send_text(
                             chat_id,
                             Some(msg_id),
                             &format!(
-                                "{} Streaming audio in <code>{target}</code> via <b>{n}</b> assistant(s) (DSP: <code>{}</code>)",
+                                "{} Streaming audio in <code>{target}</code> via <b>{n}</b> assistant(s) (DSP: <code>{}</code> · Loop: <code>{}</code>)",
                                 ctx.icon("CHECK"),
-                                dsp.profile_name()
+                                dsp.profile_name(),
+                                if loop_on { "ON" } else { "OFF" }
                             ),
                             ctx,
                         )
@@ -178,7 +191,11 @@ pub async fn handle_new_message(
                         .send_text(
                             chat_id,
                             Some(msg_id),
-                            &format!("{} Stream failed: <code>{}</code>", ctx.icon("CLOSE"), escape_html(&e.to_string())),
+                            &format!(
+                                "{} Stream failed: <code>{}</code>",
+                                ctx.icon("CLOSE"),
+                                escape_html(&e.to_string())
+                            ),
                             ctx,
                         )
                         .await;
@@ -196,7 +213,7 @@ async fn dispatch_command(
     chat_id: i64,
     sender_id: i64,
     msg_id: i32,
-    _is_private: bool,
+    is_private: bool,
     user_premium: bool,
     user_name: &str,
     ctx: EmojiCtx,
@@ -223,12 +240,26 @@ async fn dispatch_command(
             }
         }
         "help" => {
-            let card = build_help_card(ctx);
-            let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
+            let _ = bot_api.send_card(chat_id, Some(msg_id), &build_help_card(ctx)).await;
         }
-        "ping" => {
+        "ping" | "stats" => {
             let card = build_live_ping(bot_client, state, ctx).await;
             let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
+        }
+        "id" => {
+            let badge = if user_premium { "Premium" } else { "Standard" };
+            bot_api
+                .send_text(
+                    chat_id,
+                    Some(msg_id),
+                    &format!(
+                        "{} <b>Identity</b>\n<blockquote>▸ <b>User ID:</b> <code>{sender_id}</code> ({badge})\n▸ <b>Chat ID:</b> <code>{chat_id}</code>\n▸ <b>UI Rendering:</b> <code>{}</code></blockquote>",
+                        ctx.icon("USER"),
+                        if ctx.premium { "Custom Premium Emoji" } else { "Standard Unicode" }
+                    ),
+                    ctx,
+                )
+                .await;
         }
         "config" | "settings" => {
             if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
@@ -236,6 +267,106 @@ async fn dispatch_command(
             }
             let card = build_live_config(state, ctx).await;
             let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
+        }
+        "dsp" => {
+            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+                return;
+            }
+            let dsp = state.db.dsp().await;
+            let _ = bot_api.send_card(chat_id, Some(msg_id), &build_dsp_card(ctx, &dsp)).await;
+        }
+        "vol" | "volume" => {
+            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+                return;
+            }
+            let Ok(v) = args.trim().parse::<f32>() else {
+                bot_api
+                    .send_text(chat_id, Some(msg_id), &format!("{} Usage: <code>/vol &lt;0.1-50&gt;</code>", ctx.icon("INFO")), ctx)
+                    .await;
+                return;
+            };
+            let dsp = state.db.update_dsp(|d| d.volume = v).await.unwrap_or_default();
+            bot_api
+                .send_text(
+                    chat_id,
+                    Some(msg_id),
+                    &format!("{} Volume set to <code>{:.1}x</code> (Profile: <b>{}</b>)", ctx.icon("VOLUME_UP"), dsp.volume, dsp.profile_name()),
+                    ctx,
+                )
+                .await;
+        }
+        "bass" => {
+            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+                return;
+            }
+            let Ok(b) = args.trim().parse::<i32>() else {
+                bot_api
+                    .send_text(chat_id, Some(msg_id), &format!("{} Usage: <code>/bass &lt;0-40&gt;</code>", ctx.icon("INFO")), ctx)
+                    .await;
+                return;
+            };
+            let dsp = state.db.update_dsp(|d| d.bass = b).await.unwrap_or_default();
+            bot_api
+                .send_text(
+                    chat_id,
+                    Some(msg_id),
+                    &format!("{} Bass EQ set to <code>+{} dB</code> (Profile: <b>{}</b>)", ctx.icon("FIRE"), dsp.bass, dsp.profile_name()),
+                    ctx,
+                )
+                .await;
+        }
+        "pitch" => {
+            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+                return;
+            }
+            let p = PitchMode::parse(args);
+            let dsp = state.db.update_dsp(|d| d.pitch = p).await.unwrap_or_default();
+            bot_api
+                .send_text(
+                    chat_id,
+                    Some(msg_id),
+                    &format!("{} Pitch set to <code>{}</code>", ctx.icon("MIC"), dsp.pitch.label()),
+                    ctx,
+                )
+                .await;
+        }
+        "preset" => {
+            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+                return;
+            }
+            let Some(preset) = DspSettings::from_preset(args) else {
+                bot_api
+                    .send_text(
+                        chat_id,
+                        Some(msg_id),
+                        &format!("{} Usage: <code>/preset clean|bass|max|deep|high</code>", ctx.icon("INFO")),
+                        ctx,
+                    )
+                    .await;
+                return;
+            };
+            let dsp = state.db.update_dsp(|d| *d = preset).await.unwrap_or_default();
+            let _ = bot_api.send_card(chat_id, Some(msg_id), &build_dsp_card(ctx, &dsp)).await;
+        }
+        "loop" => {
+            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+                return;
+            }
+            let on = match args.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "enable" => true,
+                "off" | "0" | "false" | "disable" => false,
+                _ => !state.db.settings().await.call.loop_enabled,
+            };
+            let _ = state.db.update_call(|c| c.loop_enabled = on).await;
+            state.voice.set_active_loop(on);
+            bot_api
+                .send_text(
+                    chat_id,
+                    Some(msg_id),
+                    &format!("{} Auto-loop is now <b>{}</b>.", ctx.icon("LOOP"), if on { "ON" } else { "OFF" }),
+                    ctx,
+                )
+                .await;
         }
         "emoji" => {
             if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
@@ -249,10 +380,9 @@ async fn dispatch_command(
                         chat_id,
                         Some(msg_id),
                         &format!(
-                            "{} <b>Emoji Mode:</b> <code>{}</code>\nYour account Premium: <code>{}</code>\n\nUsage: <code>/emoji auto|premium|standard</code>",
+                            "{} <b>Emoji Mode:</b> <code>{}</code>\nYour account Premium: <code>{user_premium}</code>\n\nUsage: <code>/emoji auto|premium|standard</code>",
                             ctx.icon("DIAMOND"),
-                            s.emoji_mode.label(),
-                            user_premium
+                            s.emoji_mode.label()
                         ),
                         ctx,
                     )
@@ -357,7 +487,30 @@ async fn dispatch_command(
                 .send_text(
                     chat_id,
                     Some(msg_id),
-                    &format!("{} Stopped <b>{n}</b> active stream(s).", ctx.icon("STOP")),
+                    &format!("{} Stopped <b>{n}</b> active stream(s) &amp; cleaned temp files.", ctx.icon("STOP")),
+                    ctx,
+                )
+                .await;
+        }
+        "targets" => {
+            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+                return;
+            }
+            let list = state.db.list_targets().await;
+            let body = if list.is_empty() {
+                "<i>No saved targets yet. Use <code>/join &lt;chat_id&gt;</code>.</i>".to_string()
+            } else {
+                list.iter()
+                    .enumerate()
+                    .map(|(i, id)| format!("{}. <code>{id}</code>", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            bot_api
+                .send_text(
+                    chat_id,
+                    Some(msg_id),
+                    &format!("{} <b>Saved Targets</b> ({})\n<blockquote>{body}</blockquote>", ctx.icon("BROADCAST"), list.len()),
                     ctx,
                 )
                 .await;
@@ -370,8 +523,98 @@ async fn dispatch_command(
                 return;
             }
             let lines = state.pool.status_lines().await;
-            let card = build_userbots_card(ctx, &lines);
-            let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
+            let _ = bot_api
+                .send_card(chat_id, Some(msg_id), &build_userbots_card(ctx, &lines))
+                .await;
+        }
+        "addub" => {
+            if !state.is_owner(sender_id).await {
+                bot_api
+                    .send_text(chat_id, Some(msg_id), &format!("{} Owner only.", ctx.icon("LOCK")), ctx)
+                    .await;
+                return;
+            }
+            if !is_private {
+                // Never expose session strings in group chats — remove message immediately.
+                bot_api.delete_message(chat_id, msg_id).await;
+                bot_api
+                    .send_text(chat_id, None, &format!("{} Please use <code>/addub</code> only in private DM for security.", ctx.icon("SHIELD")), ctx)
+                    .await;
+                return;
+            }
+            let sess = args.trim();
+            if sess.is_empty() {
+                bot_api
+                    .send_text(chat_id, Some(msg_id), &format!("{} Usage: <code>/addub &lt;pyrogram_v2_session&gt;</code>", ctx.icon("INFO")), ctx)
+                    .await;
+                return;
+            }
+            match state
+                .pool
+                .add_session(sess, state.cfg.api_id, &state.cfg.api_hash)
+                .await
+            {
+                Ok((idx, uid, dc, rtt)) => {
+                    let _ = state
+                        .db
+                        .save_userbot(&UserbotRecord {
+                            session_string: sess.to_string(),
+                            phone: String::new(),
+                            added_by: sender_id,
+                            added_at: unix_now(),
+                            active: true,
+                        })
+                        .await;
+                    bot_api
+                        .send_text(
+                            chat_id,
+                            Some(msg_id),
+                            &format!(
+                                "{} Assistant <b>#{idx}</b> connected (DC{dc}, id <code>{uid}</code>, <code>{rtt} ms</code>) &amp; saved.",
+                                ctx.icon("CHECK")
+                            ),
+                            ctx,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    bot_api
+                        .send_text(
+                            chat_id,
+                            Some(msg_id),
+                            &format!("{} Failed to add assistant: <code>{}</code>", ctx.icon("CLOSE"), escape_html(&e.to_string())),
+                            ctx,
+                        )
+                        .await;
+                }
+            }
+        }
+        "delub" => {
+            if !state.is_owner(sender_id).await {
+                bot_api
+                    .send_text(chat_id, Some(msg_id), &format!("{} Owner only.", ctx.icon("LOCK")), ctx)
+                    .await;
+                return;
+            }
+            let Ok(idx) = args.trim().parse::<usize>() else {
+                bot_api
+                    .send_text(chat_id, Some(msg_id), &format!("{} Usage: <code>/delub &lt;index&gt;</code>", ctx.icon("INFO")), ctx)
+                    .await;
+                return;
+            };
+            match state.pool.remove_index(idx) {
+                Some(sess) => {
+                    let _ = state.db.delete_userbot_by_session(&sess).await;
+                    bot_api
+                        .send_text(chat_id, Some(msg_id), &format!("{} Assistant <b>#{idx}</b> disconnected &amp; removed.", ctx.icon("TRASH")), ctx)
+                        .await;
+                }
+                None => {
+                    bot_api
+                        .send_text(chat_id, Some(msg_id), &format!("{} Assistant <code>#{idx}</code> not found.", ctx.icon("WARN")), ctx)
+                        .await;
+                }
+            }
         }
         "addsudo" => {
             if !state.is_owner(sender_id).await {
@@ -439,6 +682,7 @@ async fn dispatch_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_callback(
     bot_client: Arc<ferogram::Client>,
     bot_api: BotApi,
@@ -471,7 +715,6 @@ pub async fn handle_callback(
         return;
     }
 
-    // Mutating panels require authorization.
     if !state.is_authorized(user_id).await {
         bot_api
             .answer_callback(query_id, Some("Authorized users only."), true)
@@ -521,6 +764,16 @@ pub async fn handle_callback(
                 .await;
             let card = build_live_config(&state, updated_ctx).await;
             let _ = bot_api.edit_card(chat_id, message_id, &card).await;
+        }
+        s if s.starts_with("dsp:preset:") => {
+            let name = s.trim_start_matches("dsp:preset:");
+            if let Some(p) = DspSettings::from_preset(name) {
+                let dsp = state.db.update_dsp(|d| *d = p).await.unwrap_or_default();
+                bot_api
+                    .answer_callback(query_id, Some(&format!("Preset: {}", dsp.profile_name())), false)
+                    .await;
+                let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
+            }
         }
         "dsp:vol:1" | "dsp:vol:3" | "dsp:vol:10" => {
             let v: f32 = data.rsplit(':').next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -580,6 +833,22 @@ pub async fn handle_callback(
             bot_api.answer_callback(query_id, Some("Noise suppression toggled"), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_audio_card(ctx, &call)).await;
         }
+        "audio:loop:toggle" => {
+            let call = state
+                .db
+                .update_call(|c| c.loop_enabled = !c.loop_enabled)
+                .await
+                .unwrap_or_default();
+            state.voice.set_active_loop(call.loop_enabled);
+            bot_api
+                .answer_callback(
+                    query_id,
+                    Some(if call.loop_enabled { "Auto-loop ON" } else { "Auto-loop OFF" }),
+                    false,
+                )
+                .await;
+            let _ = bot_api.edit_card(chat_id, message_id, &build_audio_card(ctx, &call)).await;
+        }
         _ => {
             bot_api.answer_callback(query_id, None, false).await;
         }
@@ -636,6 +905,8 @@ async fn build_live_ping(
     .await;
     let bot_rtt = t0.elapsed().as_millis();
     let db_rtt = state.db.ping_ms().await;
+    let targets = state.db.target_count().await;
+    let sudo_count = state.db.sudo_list().await.len();
     let mut sys = System::new();
     let pid = Pid::from_u32(std::process::id());
     sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
@@ -650,6 +921,8 @@ async fn build_live_ping(
         state.started_at.elapsed().as_secs(),
         state.pool.online_count(),
         state.voice.active_count(),
+        targets,
+        sudo_count,
         mem_mb,
     )
 }
@@ -692,6 +965,7 @@ mod tests {
             Some(("emoji".into(), "auto"))
         );
         assert_eq!(parse_command("/config"), Some(("config".into(), "")));
+        assert_eq!(parse_command("/preset bass"), Some(("preset".into(), "bass")));
         assert_eq!(parse_command("hello world"), None);
     }
 }

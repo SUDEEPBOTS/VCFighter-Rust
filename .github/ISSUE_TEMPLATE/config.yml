@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Telegram Updates Channel
+    url: https://t.me/heartstealer_x
+    about: Announcements and community updates for SUDEEPBOTS projects.
+  - name: Original Python Repo
+    url: https://github.com/SUDEEPBOTS/VCFIGHTER
+    about: Legacy Python / Pyrogram / PyTgCalls implementation.

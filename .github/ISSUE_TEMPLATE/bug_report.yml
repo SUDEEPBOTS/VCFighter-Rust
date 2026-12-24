@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a bug or unexpected behavior in VCFighter-Rust
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting an issue! Please fill in the details below. Never paste real tokens, `.env` secrets, or session strings.
+  - type: input
+    id: version
+    attributes:
+      label: Commit / Version
+      placeholder: "e.g. f0a3955 / 0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: env
+    attributes:
+      label: Deployment Environment
+      options:
+        - Docker / VPS (Linux)
+        - Railway
+        - Local Cargo build
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (Redacted)
+      render: text

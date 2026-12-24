@@ -195,6 +195,9 @@ fn build_markup(rows: &Keyboard, include_custom_emoji: bool) -> Value {
                             obj["icon_custom_emoji_id"] = json!(eid);
                         }
                     }
+                    if let Some(style) = &btn.style {
+                        obj["style"] = json!(style);
+                    }
                     obj
                 })
                 .collect()

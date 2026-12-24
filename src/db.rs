@@ -113,6 +113,9 @@ impl Db {
                 if let Ok(ns) = c.get_bool("noise_suppression") {
                     s.call.noise_suppression = ns;
                 }
+                if let Ok(lp) = c.get_bool("loop_enabled") {
+                    s.call.loop_enabled = lp;
+                }
             }
         } else {
             let s = self.settings_cache.read().await.clone();
@@ -204,6 +207,7 @@ impl Db {
                         "stream_type": &s.call.stream_type,
                         "quality": &s.call.quality,
                         "noise_suppression": s.call.noise_suppression,
+                        "loop_enabled": s.call.loop_enabled,
                     }
                 }},
             )
@@ -356,6 +360,15 @@ impl Db {
         Ok(())
     }
 
+    pub async fn delete_userbot_by_session(&self, session_string: &str) -> Result<bool> {
+        let res = self
+            .inner
+            .collection::<Document>("userbots")
+            .delete_one(doc! { "session_string": session_string })
+            .await?;
+        Ok(res.deleted_count > 0)
+    }
+
     // ── Targets ───────────────────────────────────────────────────
 
     pub async fn upsert_target(&self, chat_id: i64, invite_link: &str) -> Result<()> {
@@ -387,6 +400,24 @@ impl Db {
             return Ok(doc.get_i64("chat_id").ok());
         }
         Ok(None)
+    }
+
+    pub async fn list_targets(&self) -> Vec<i64> {
+        let mut out = Vec::new();
+        if let Ok(mut cur) = self
+            .inner
+            .collection::<Document>("targets")
+            .find(doc! {})
+            .sort(doc! { "added_at": -1 })
+            .await
+        {
+            while let Ok(Some(doc)) = cur.try_next().await {
+                if let Ok(cid) = doc.get_i64("chat_id") {
+                    out.push(cid);
+                }
+            }
+        }
+        out
     }
 
     pub async fn target_count(&self) -> usize {

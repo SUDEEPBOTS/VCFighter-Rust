@@ -67,7 +67,6 @@ impl EmojiMode {
             Self::Standard => Self::Auto,
         }
     }
-    /// Resolve whether to send Telegram custom emojis for a given user.
     pub fn should_use_premium(&self, user_is_premium: bool) -> bool {
         match self {
             Self::Auto => user_is_premium,
@@ -161,10 +160,54 @@ impl DspSettings {
             "Clean (Bypass)"
         } else if self.volume >= 10.0 && self.compressor && self.limiter && self.bass >= 30 {
             "Studio Max"
-        } else if self.bass >= 15 && !self.echo {
+        } else if self.bass >= 15 && !self.echo && self.pitch == PitchMode::Normal {
             "Bass Boost"
+        } else if self.pitch == PitchMode::Demon && self.echo {
+            "Deep Reverb"
+        } else if self.pitch == PitchMode::Chipmunk {
+            "High Pitch"
         } else {
             "Custom DSP"
+        }
+    }
+
+    /// Apply a named preset (`clean`, `bass`, `max`, `deep`, `high`).
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "clean" | "reset" | "normal" => Some(Self::default()),
+            "bass" | "boost" => Some(Self {
+                volume: 2.0,
+                compressor: false,
+                limiter: true,
+                bass: 20,
+                pitch: PitchMode::Normal,
+                echo: false,
+            }),
+            "max" | "studio" => Some(Self {
+                volume: 12.0,
+                compressor: true,
+                limiter: true,
+                bass: 30,
+                pitch: PitchMode::Normal,
+                echo: false,
+            }),
+            "deep" | "demon" | "reverb" => Some(Self {
+                volume: 1.5,
+                compressor: true,
+                limiter: true,
+                bass: 10,
+                pitch: PitchMode::Demon,
+                echo: true,
+            }),
+            "high" | "chipmunk" => Some(Self {
+                volume: 1.2,
+                compressor: false,
+                limiter: true,
+                bass: 0,
+                pitch: PitchMode::Chipmunk,
+                echo: false,
+            }),
+            _ => None,
         }
     }
 }
@@ -174,6 +217,7 @@ pub struct CallSettings {
     pub stream_type: String,
     pub quality: String,
     pub noise_suppression: bool,
+    pub loop_enabled: bool,
 }
 
 impl Default for CallSettings {
@@ -182,6 +226,7 @@ impl Default for CallSettings {
             stream_type: "audio".to_string(),
             quality: "medium".to_string(),
             noise_suppression: false,
+            loop_enabled: false,
         }
     }
 }
@@ -242,6 +287,7 @@ impl AppConfig {
             stream_type: opt_env("DEFAULT_STREAM_TYPE", "audio").to_ascii_lowercase(),
             quality: opt_env("DEFAULT_QUALITY", "medium").to_ascii_lowercase(),
             noise_suppression: parse_bool(&opt_env("DEFAULT_NOISE_SUPPRESSION", "false")),
+            loop_enabled: parse_bool(&opt_env("DEFAULT_LOOP", "false")),
         };
 
         let default_dsp = DspSettings {
@@ -325,17 +371,20 @@ mod tests {
     }
 
     #[test]
-    fn dsp_clean_and_profile_labels() {
-        let mut d = DspSettings::default();
+    fn dsp_clean_and_presets() {
+        let d = DspSettings::default();
         assert!(d.is_clean());
         assert_eq!(d.profile_name(), "Clean (Bypass)");
-        d.bass = 20;
-        assert!(!d.is_clean());
-        assert_eq!(d.profile_name(), "Bass Boost");
-        d.volume = 12.0;
-        d.compressor = true;
-        d.limiter = true;
-        d.bass = 30;
-        assert_eq!(d.profile_name(), "Studio Max");
+
+        let bass = DspSettings::from_preset("bass").unwrap();
+        assert_eq!(bass.profile_name(), "Bass Boost");
+
+        let max = DspSettings::from_preset("max").unwrap();
+        assert_eq!(max.profile_name(), "Studio Max");
+
+        let deep = DspSettings::from_preset("deep").unwrap();
+        assert_eq!(deep.profile_name(), "Deep Reverb");
+
+        assert!(DspSettings::from_preset("unknown").is_none());
     }
 }
