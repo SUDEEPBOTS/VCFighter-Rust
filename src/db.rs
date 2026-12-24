@@ -2,7 +2,9 @@
 //!
 //! Collections: `settings`, `dsp`, `userbots`, `targets`, `sudo`, `recordings`, `access_hashes`.
 
-use crate::config::{AppConfig, CallSettings, DspSettings, EmojiMode, PitchMode, StreamMode};
+use crate::config::{
+    AppConfig, CallSettings, DspSettings, EmojiMode, PitchMode, StreamMode, SudoPerms,
+};
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use futures::TryStreamExt;
@@ -45,6 +47,7 @@ pub struct GlobalSettings {
     pub emoji_mode: EmojiMode,
     pub logger_chat: i64,
     pub call: CallSettings,
+    pub sudo_perms: SudoPerms,
 }
 
 #[derive(Clone)]
@@ -73,6 +76,7 @@ impl Db {
             emoji_mode: cfg.default_emoji_mode,
             logger_chat: cfg.log_channel,
             call: cfg.default_call.clone(),
+            sudo_perms: SudoPerms::default(),
         };
         let db = Self {
             inner,
@@ -115,6 +119,23 @@ impl Db {
                 }
                 if let Ok(lp) = c.get_bool("loop_enabled") {
                     s.call.loop_enabled = lp;
+                }
+            }
+            if let Ok(sp) = doc.get_document("sudo_perms") {
+                if let Ok(v) = sp.get_bool("voice") {
+                    s.sudo_perms.voice = v;
+                }
+                if let Ok(v) = sp.get_bool("dsp") {
+                    s.sudo_perms.dsp = v;
+                }
+                if let Ok(v) = sp.get_bool("settings") {
+                    s.sudo_perms.settings = v;
+                }
+                if let Ok(v) = sp.get_bool("targets") {
+                    s.sudo_perms.targets = v;
+                }
+                if let Ok(v) = sp.get_bool("connect") {
+                    s.sudo_perms.connect = v;
                 }
             }
         } else {
@@ -208,6 +229,13 @@ impl Db {
                         "quality": &s.call.quality,
                         "noise_suppression": s.call.noise_suppression,
                         "loop_enabled": s.call.loop_enabled,
+                    },
+                    "sudo_perms": {
+                        "voice": s.sudo_perms.voice,
+                        "dsp": s.sudo_perms.dsp,
+                        "settings": s.sudo_perms.settings,
+                        "targets": s.sudo_perms.targets,
+                        "connect": s.sudo_perms.connect,
                     }
                 }},
             )
@@ -232,6 +260,20 @@ impl Db {
             s.clone()
         };
         self.persist_settings(&snapshot).await
+    }
+
+    pub async fn update_sudo_perms<F: FnOnce(&mut SudoPerms)>(&self, f: F) -> Result<SudoPerms> {
+        let snapshot = {
+            let mut s = self.settings_cache.write().await;
+            f(&mut s.sudo_perms);
+            s.clone()
+        };
+        self.persist_settings(&snapshot).await?;
+        Ok(snapshot.sudo_perms)
+    }
+
+    pub async fn sudo_perms(&self) -> SudoPerms {
+        self.settings_cache.read().await.sudo_perms.clone()
     }
 
     pub async fn update_call<F: FnOnce(&mut CallSettings)>(&self, f: F) -> Result<CallSettings> {

@@ -2,14 +2,15 @@
 //! inline panel callbacks, and adaptive Premium emoji resolver.
 
 use crate::bot_api::BotApi;
-use crate::config::{DspSettings, EmojiMode, PitchMode, StreamMode};
+use crate::config::{DspSettings, EmojiMode, Perm, PitchMode, StreamMode};
 use crate::db::{unix_now, UserbotRecord};
 use crate::login::{start_phone_login, submit_2fa, submit_otp, LoginState, StepResult};
 use crate::state::AppState;
 use crate::ui::emoji::{escape_html, EmojiCtx};
 use crate::ui::rich::{
     build_audio_card, build_config_card, build_connect_card, build_dsp_card, build_help_card,
-    build_ping_card, build_start_card, build_userbots_card, BtnStyle, RichButton, RichCard,
+    build_ping_card, build_start_card, build_sudo_perms_card, build_userbots_card, BtnStyle,
+    RichButton, RichCard,
 };
 use dashmap::DashMap;
 use ferogram_tl_types as tl;
@@ -215,8 +216,8 @@ pub async fn handle_new_message(
         }
     }
 
-    // Interactive DM Connect wizard steps (owner-only).
-    if is_private && state.is_owner(sender_id).await {
+    // Interactive DM Connect wizard steps (Owner or Sudo with Perm::Connect).
+    if is_private && state.has_perm(sender_id, Perm::Connect).await {
         if let Some(text) = raw_msg.text() {
             let maybe_step = CONNECT_FLOWS.get(&sender_id).and_then(|e| {
                 let (step, at) = e.value();
@@ -236,7 +237,7 @@ pub async fn handle_new_message(
     }
 
     // Handle DM voice/audio streaming when in DM mode.
-    if is_private && state.is_authorized(sender_id).await {
+    if is_private && state.has_perm(sender_id, Perm::Voice).await {
         let settings = state.db.settings().await;
         if settings.mode == StreamMode::Dm && is_audio_media(&raw_msg) {
             let target = match state.db.primary_target().await.ok().flatten() {
@@ -543,10 +544,7 @@ async fn dispatch_command(
                 .await;
         }
         "connect" => {
-            if !state.is_owner(sender_id).await {
-                bot_api
-                    .send_text(chat_id, Some(msg_id), &format!("{} Owner only.", ctx.icon("LOCK")), ctx)
-                    .await;
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Connect, ctx).await {
                 return;
             }
             if !is_private {
@@ -580,21 +578,21 @@ async fn dispatch_command(
                 .await;
         }
         "config" | "settings" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Settings, ctx).await {
                 return;
             }
             let card = build_live_config(state, ctx).await;
             let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
         }
         "dsp" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Dsp, ctx).await {
                 return;
             }
             let dsp = state.db.dsp().await;
             let _ = bot_api.send_card(chat_id, Some(msg_id), &build_dsp_card(ctx, &dsp)).await;
         }
         "vol" | "volume" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Dsp, ctx).await {
                 return;
             }
             let Ok(v) = args.trim().parse::<f32>() else {
@@ -614,7 +612,7 @@ async fn dispatch_command(
                 .await;
         }
         "bass" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Dsp, ctx).await {
                 return;
             }
             let Ok(b) = args.trim().parse::<i32>() else {
@@ -634,7 +632,7 @@ async fn dispatch_command(
                 .await;
         }
         "pitch" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Dsp, ctx).await {
                 return;
             }
             let p = PitchMode::parse(args);
@@ -649,7 +647,7 @@ async fn dispatch_command(
                 .await;
         }
         "preset" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Dsp, ctx).await {
                 return;
             }
             let Some(preset) = DspSettings::from_preset(args) else {
@@ -667,7 +665,7 @@ async fn dispatch_command(
             let _ = bot_api.send_card(chat_id, Some(msg_id), &build_dsp_card(ctx, &dsp)).await;
         }
         "loop" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Voice, ctx).await {
                 return;
             }
             let on = match args.trim().to_ascii_lowercase().as_str() {
@@ -687,7 +685,7 @@ async fn dispatch_command(
                 .await;
         }
         "emoji" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Settings, ctx).await {
                 return;
             }
             let arg = args.trim();
@@ -720,7 +718,7 @@ async fn dispatch_command(
                 .await;
         }
         "dm" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Voice, ctx).await {
                 return;
             }
             let _ = state.db.set_mode(StreamMode::Dm).await;
@@ -734,7 +732,7 @@ async fn dispatch_command(
                 .await;
         }
         "auto" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Voice, ctx).await {
                 return;
             }
             let _ = state.db.set_mode(StreamMode::Auto).await;
@@ -748,7 +746,7 @@ async fn dispatch_command(
                 .await;
         }
         "join" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Voice, ctx).await {
                 return;
             }
             let target: i64 = args.trim().parse().unwrap_or(chat_id);
@@ -777,7 +775,7 @@ async fn dispatch_command(
             }
         }
         "leave" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Voice, ctx).await {
                 return;
             }
             let target: i64 = args.trim().parse().unwrap_or(chat_id);
@@ -792,7 +790,7 @@ async fn dispatch_command(
                 .await;
         }
         "stop" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Voice, ctx).await {
                 return;
             }
             let n = state.voice.stop_all(None).await;
@@ -806,7 +804,7 @@ async fn dispatch_command(
                 .await;
         }
         "targets" => {
-            if !require_auth(bot_api, state, chat_id, sender_id, msg_id, ctx).await {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Targets, ctx).await {
                 return;
             }
             let list = state.db.list_targets().await;
@@ -829,20 +827,27 @@ async fn dispatch_command(
                 .await;
         }
         "userbots" => {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Connect, ctx).await {
+                return;
+            }
+            let card = build_userbots_card(ctx, &state.pool.list_summary());
+            let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
+        }
+        "sudoperms" => {
             if !state.is_owner(sender_id).await {
                 bot_api
                     .send_text(chat_id, Some(msg_id), &format!("{} Owner only.", ctx.icon("LOCK")), ctx)
                     .await;
                 return;
             }
-            let card = build_userbots_card(ctx, &state.pool.list_summary());
-            let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
+            let perms = state.db.sudo_perms().await;
+            let count = state.db.sudo_list().await.len();
+            let _ = bot_api
+                .send_card(chat_id, Some(msg_id), &build_sudo_perms_card(ctx, &perms, count))
+                .await;
         }
         "addub" => {
-            if !state.is_owner(sender_id).await {
-                bot_api
-                    .send_text(chat_id, Some(msg_id), &format!("{} Owner only.", ctx.icon("LOCK")), ctx)
-                    .await;
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Connect, ctx).await {
                 return;
             }
             if !is_private {
@@ -863,10 +868,7 @@ async fn dispatch_command(
             finalize_assistant_session(bot_api, state, chat_id, sender_id, sess, ctx).await;
         }
         "delub" => {
-            if !state.is_owner(sender_id).await {
-                bot_api
-                    .send_text(chat_id, Some(msg_id), &format!("{} Owner only.", ctx.icon("LOCK")), ctx)
-                    .await;
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Connect, ctx).await {
                 return;
             }
             let Ok(idx) = args.trim().parse::<usize>() else {
@@ -987,13 +989,37 @@ pub async fn handle_callback(
         return;
     }
 
-    // Owner-only Connect & Logout flows.
+    // Owner-only Sudo Permissions panel & toggles.
+    if data == "panel:sudo_perms" || data.starts_with("sp:") {
+        if !state.is_owner(user_id).await {
+            bot_api.answer_callback(query_id, Some("Owner only."), true).await;
+            return;
+        }
+        let perms = match data.as_str() {
+            "sp:toggle:voice" => state.db.update_sudo_perms(|p| p.voice = !p.voice).await.unwrap_or_default(),
+            "sp:toggle:dsp" => state.db.update_sudo_perms(|p| p.dsp = !p.dsp).await.unwrap_or_default(),
+            "sp:toggle:settings" => state.db.update_sudo_perms(|p| p.settings = !p.settings).await.unwrap_or_default(),
+            "sp:toggle:targets" => state.db.update_sudo_perms(|p| p.targets = !p.targets).await.unwrap_or_default(),
+            "sp:toggle:connect" => state.db.update_sudo_perms(|p| p.connect = !p.connect).await.unwrap_or_default(),
+            "sp:all:on" => state.db.update_sudo_perms(|p| p.set_all(true)).await.unwrap_or_default(),
+            "sp:all:off" => state.db.update_sudo_perms(|p| p.set_all(false)).await.unwrap_or_default(),
+            _ => state.db.sudo_perms().await,
+        };
+        let count = state.db.sudo_list().await.len();
+        bot_api.answer_callback(query_id, Some(&format!("Enabled: {}/5", perms.enabled_count())), false).await;
+        let _ = bot_api
+            .edit_card(chat_id, message_id, &build_sudo_perms_card(ctx, &perms, count))
+            .await;
+        return;
+    }
+
+    // Connect & Logout flows (Owner or Sudo with Perm::Connect).
     if data == "panel:connect"
         || data.starts_with("connect:")
         || data.starts_with("ub:logout:")
     {
-        if !state.is_owner(user_id).await {
-            bot_api.answer_callback(query_id, Some("Owner only."), true).await;
+        if !state.has_perm(user_id, Perm::Connect).await {
+            bot_api.answer_callback(query_id, Some("Connect permission disabled."), true).await;
             return;
         }
         if data == "panel:connect" {
@@ -1061,9 +1087,18 @@ pub async fn handle_callback(
         }
     }
 
-    if !state.is_authorized(user_id).await {
+    let needed = if data.starts_with("dsp:") || data == "panel:dsp" {
+        Perm::Dsp
+    } else if data == "panel:userbots" {
+        Perm::Connect
+    } else if data.starts_with("set:mode:") || data == "audio:loop:toggle" {
+        Perm::Voice
+    } else {
+        Perm::Settings
+    };
+    if !state.has_perm(user_id, needed).await {
         bot_api
-            .answer_callback(query_id, Some("Authorized users only."), true)
+            .answer_callback(query_id, Some("Permission disabled for sudo users."), true)
             .await;
         return;
     }
@@ -1201,25 +1236,24 @@ pub async fn handle_callback(
     }
 }
 
-async fn require_auth(
+async fn require_perm(
     bot_api: &BotApi,
     state: &AppState,
     chat_id: i64,
     sender_id: i64,
     msg_id: i32,
+    perm: Perm,
     ctx: EmojiCtx,
 ) -> bool {
-    if state.is_authorized(sender_id).await {
+    if state.has_perm(sender_id, perm).await {
         return true;
     }
-    bot_api
-        .send_text(
-            chat_id,
-            Some(msg_id),
-            &format!("{} Authorized users only.", ctx.icon("LOCK")),
-            ctx,
-        )
-        .await;
+    let msg = if state.db.is_sudo(sender_id).await {
+        format!("{} This permission is disabled for sudo users.", ctx.icon("LOCK"))
+    } else {
+        format!("{} Authorized users only.", ctx.icon("LOCK"))
+    };
+    bot_api.send_text(chat_id, Some(msg_id), &msg, ctx).await;
     false
 }
 

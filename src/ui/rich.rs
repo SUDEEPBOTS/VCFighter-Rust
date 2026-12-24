@@ -1,7 +1,7 @@
 //! Rich HTML message card builders and styled Bot API 9.4+ inline keyboards
 //! with adaptive Premium custom emoji support (`is_premium` -> custom emoji, normal -> Unicode).
 
-use crate::config::{CallSettings, DspSettings, EmojiMode, StreamMode};
+use crate::config::{CallSettings, DspSettings, EmojiMode, StreamMode, SudoPerms};
 use crate::ui::emoji::{escape_html, small_caps, EmojiCtx};
 use serde::Serialize;
 
@@ -197,7 +197,8 @@ pub fn build_help_card(ctx: EmojiCtx) -> RichCard {
          {users} <code>/userbots</code> — Assistant pool, RTT &amp; Logout\n\
          {plus} <code>/addub &lt;session&gt;</code> — Hot-add Pyrogram v2 session\n\
          {trash} <code>/delub &lt;index&gt;</code> — Remove assistant session\n\
-         {crown} <code>/addsudo</code> / <code>/delsudo</code> / <code>/sudolist</code></blockquote>",
+         {crown} <code>/addsudo</code> / <code>/delsudo</code> / <code>/sudolist</code>\n\
+         {lock} <code>/sudoperms</code> — Configure sudo user permissions</blockquote>",
         info = ctx.icon("INFO"),
         hdr = small_caps("COMMAND REFERENCE"),
         mic = ctx.icon("MIC"),
@@ -228,6 +229,7 @@ pub fn build_help_card(ctx: EmojiCtx) -> RichCard {
         plus = ctx.icon("PLUS"),
         trash = ctx.icon("TRASH"),
         crown = ctx.icon("CROWN"),
+        lock = ctx.icon("LOCK"),
     );
     let buttons = vec![vec![
         RichButton::cb_styled(ctx, Some("BACK"), "Back", "panel:home", Some(BtnStyle::Primary)),
@@ -323,12 +325,15 @@ pub fn build_config_card(
             RichButton::cb(
                 ctx,
                 Some("DIAMOND"),
-                format!("Emoji: {}", emoji_mode.label()),
+                format!("Display: {}", emoji_mode.label()),
                 "set:emoji:cycle",
             ),
-            RichButton::cb(ctx, Some("PING"), "Telemetry", "panel:ping"),
+            RichButton::cb_styled(ctx, Some("SHIELD"), "Sudo Access", "panel:sudo_perms", Some(BtnStyle::Primary)),
         ],
-        vec![RichButton::cb_styled(ctx, Some("CLOSE"), "Close", "panel:close", Some(BtnStyle::Danger))],
+        vec![
+            RichButton::cb(ctx, Some("PING"), "Telemetry", "panel:ping"),
+            RichButton::cb_styled(ctx, Some("CLOSE"), "Close", "panel:close", Some(BtnStyle::Danger)),
+        ],
     ];
     RichCard {
         html,
@@ -601,6 +606,66 @@ pub fn build_userbots_card(
         "panel:home",
         None,
     )]);
+
+    RichCard {
+        html,
+        buttons,
+        premium_used: ctx.premium,
+    }
+}
+
+/// Separate Owner-only panel to configure what sudo users are allowed to access.
+pub fn build_sudo_perms_card(ctx: EmojiCtx, perms: &SudoPerms, sudo_count: usize) -> RichCard {
+    let badge = |b: bool| if b { "ON" } else { "OFF" };
+    let st = |b: bool| if b { Some(BtnStyle::Success) } else { None };
+    let html = format!(
+        "{shield} <b>{hdr}</b>\n\n\
+         <blockquote>{crown} <b>Sudo Users:</b> <code>{sudo_count}</code> · <b>Enabled:</b> <code>{}/5</code>\n\n\
+         {mic} <b>Voice Control:</b> <code>{v}</code> (join/leave/stop/loop/dm)\n\
+         {sliders} <b>Audio DSP:</b> <code>{d}</code> (dsp/preset/vol/bass/pitch)\n\
+         {gear} <b>Settings &amp; UI:</b> <code>{s}</code> (config/emoji/audio)\n\
+         {bcast} <b>Targets:</b> <code>{t}</code> (/targets)\n\
+         {key} <b>Connect &amp; Sessions:</b> <code>{c}</code> (connect/addub/logout)</blockquote>\n\
+         <i>{lock} Owner always retains full access.</i>",
+        perms.enabled_count(),
+        shield = ctx.icon("SHIELD"),
+        hdr = small_caps("SUDO PERMISSIONS"),
+        crown = ctx.icon("CROWN"),
+        mic = ctx.icon("MIC"),
+        v = badge(perms.voice),
+        sliders = ctx.icon("SLIDERS"),
+        d = badge(perms.dsp),
+        gear = ctx.icon("SETTINGS"),
+        s = badge(perms.settings),
+        bcast = ctx.icon("BROADCAST"),
+        t = badge(perms.targets),
+        key = ctx.icon("KEY"),
+        c = badge(perms.connect),
+        lock = ctx.icon("LOCK"),
+    );
+
+    let buttons = vec![
+        vec![
+            RichButton::cb_styled(ctx, Some("MIC"), format!("Voice: {}", badge(perms.voice)), "sp:toggle:voice", st(perms.voice)),
+            RichButton::cb_styled(ctx, Some("SLIDERS"), format!("DSP: {}", badge(perms.dsp)), "sp:toggle:dsp", st(perms.dsp)),
+        ],
+        vec![
+            RichButton::cb_styled(ctx, Some("SETTINGS"), format!("Settings: {}", badge(perms.settings)), "sp:toggle:settings", st(perms.settings)),
+            RichButton::cb_styled(ctx, Some("BROADCAST"), format!("Targets: {}", badge(perms.targets)), "sp:toggle:targets", st(perms.targets)),
+        ],
+        vec![RichButton::cb_styled(
+            ctx,
+            Some("KEY"),
+            format!("Connect & Sessions: {}", badge(perms.connect)),
+            "sp:toggle:connect",
+            st(perms.connect),
+        )],
+        vec![
+            RichButton::cb_styled(ctx, Some("CHECK"), "Allow All", "sp:all:on", Some(BtnStyle::Success)),
+            RichButton::cb_styled(ctx, Some("CLOSE"), "Revoke All", "sp:all:off", Some(BtnStyle::Danger)),
+        ],
+        vec![RichButton::cb_styled(ctx, Some("BACK"), "Back", "panel:home", Some(BtnStyle::Primary))],
+    ];
 
     RichCard {
         html,

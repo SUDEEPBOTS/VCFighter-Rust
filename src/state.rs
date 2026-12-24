@@ -1,6 +1,6 @@
 //! Shared application state passed across bot handlers, voice engine, and health server.
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, Perm};
 use crate::db::Db;
 use crate::userbot::AssistantPool;
 use crate::voice::VoiceEngine;
@@ -19,7 +19,13 @@ impl AppState {
         user_id == self.cfg.owner_id
     }
 
-    pub async fn is_authorized(&self, user_id: i64) -> bool {
-        user_id == self.cfg.owner_id || self.db.is_sudo(user_id).await
+    pub async fn has_perm(&self, user_id: i64, perm: Perm) -> bool {
+        if user_id == self.cfg.owner_id {
+            return true;
+        }
+        if !self.db.is_sudo(user_id).await {
+            return false;
+        }
+        self.db.sudo_perms().await.allows(perm)
     }
 }

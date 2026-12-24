@@ -212,6 +212,68 @@ impl DspSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Perm {
+    Voice,
+    Dsp,
+    Settings,
+    Targets,
+    Connect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SudoPerms {
+    /// `/join`, `/leave`, `/stop`, `/loop`, `/dm`, `/auto`, DM audio streaming.
+    pub voice: bool,
+    /// `/dsp`, `/preset`, `/vol`, `/bass`, `/pitch`, DSP Studio panel.
+    pub dsp: bool,
+    /// `/config`, `/settings`, `/emoji`, Audio Settings panel.
+    pub settings: bool,
+    /// `/targets` saved target list.
+    pub targets: bool,
+    /// `/connect`, `/addub`, `/delub`, `/userbots`, assistant logout (off by default).
+    pub connect: bool,
+}
+
+impl Default for SudoPerms {
+    fn default() -> Self {
+        Self {
+            voice: true,
+            dsp: true,
+            settings: true,
+            targets: true,
+            connect: false,
+        }
+    }
+}
+
+impl SudoPerms {
+    pub fn allows(&self, perm: Perm) -> bool {
+        match perm {
+            Perm::Voice => self.voice,
+            Perm::Dsp => self.dsp,
+            Perm::Settings => self.settings,
+            Perm::Targets => self.targets,
+            Perm::Connect => self.connect,
+        }
+    }
+
+    pub fn set_all(&mut self, enabled: bool) {
+        self.voice = enabled;
+        self.dsp = enabled;
+        self.settings = enabled;
+        self.targets = enabled;
+        self.connect = enabled;
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        [self.voice, self.dsp, self.settings, self.targets, self.connect]
+            .into_iter()
+            .filter(|b| *b)
+            .count()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallSettings {
     pub stream_type: String,
@@ -386,5 +448,22 @@ mod tests {
         assert_eq!(deep.profile_name(), "Deep Reverb");
 
         assert!(DspSettings::from_preset("unknown").is_none());
+    }
+
+    #[test]
+    fn sudo_perms_defaults_and_all_toggle() {
+        let mut p = SudoPerms::default();
+        assert!(p.allows(Perm::Voice));
+        assert!(p.allows(Perm::Dsp));
+        assert!(!p.allows(Perm::Connect));
+        assert_eq!(p.enabled_count(), 4);
+
+        p.set_all(true);
+        assert!(p.allows(Perm::Connect));
+        assert_eq!(p.enabled_count(), 5);
+
+        p.set_all(false);
+        assert!(!p.allows(Perm::Voice));
+        assert_eq!(p.enabled_count(), 0);
     }
 }
