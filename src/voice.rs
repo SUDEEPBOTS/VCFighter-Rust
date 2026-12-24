@@ -28,6 +28,101 @@ pub fn ntg_chat_id(chat_id: i64) -> i64 {
     chat_id
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinTarget {
+    Invite(String),
+    Username(String),
+}
+
+/// Parse a public group/channel link (`@user`, `t.me/user`) or private invite link
+/// (`https://t.me/+HASH`, `t.me/joinchat/HASH`, `+HASH`).
+pub fn parse_join_target(raw: &str) -> Option<JoinTarget> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Strip query string / fragment.
+    if let Some((head, _)) = s.split_once('?') {
+        s = head;
+    }
+    if let Some((head, _)) = s.split_once('#') {
+        s = head;
+    }
+    s = s.trim_end_matches('/');
+
+    // Strip URL scheme & telegram host prefixes.
+    for prefix in [
+        "https://telegram.me/",
+        "http://telegram.me/",
+        "telegram.me/",
+        "https://t.me/",
+        "http://t.me/",
+        "t.me/",
+    ] {
+        if let Some(rest) = s
+            .get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+        {
+            s = rest;
+            break;
+        }
+    }
+
+    // Private invite: `+HASH` or `joinchat/HASH`
+    if let Some(hash) = s.strip_prefix('+') {
+        let h = hash.split('/').next().unwrap_or("").trim();
+        if h.len() >= 6 && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Some(JoinTarget::Invite(h.to_string()));
+        }
+        return None;
+    }
+    if let Some(rest) = s
+        .get(..9)
+        .filter(|p| p.eq_ignore_ascii_case("joinchat/"))
+        .map(|_| &s[9..])
+    {
+        let h = rest.split('/').next().unwrap_or("").trim();
+        if h.len() >= 6 && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Some(JoinTarget::Invite(h.to_string()));
+        }
+        return None;
+    }
+
+    // Reject internal `t.me/c/<id>/...` links (no username or invite hash).
+    if s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("c/")) {
+        return None;
+    }
+
+    // Public username: `@name` or `name` (strip optional trailing `/msg_id`).
+    let uname = s
+        .trim_start_matches('@')
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if uname.len() >= 4
+        && uname.len() <= 32
+        && uname
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && uname.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        return Some(JoinTarget::Username(uname.to_string()));
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GcJoinReport {
+    pub chat_id: Option<i64>,
+    pub title: Option<String>,
+    pub joined: usize,
+    pub already: usize,
+    pub requested: usize,
+    pub failed: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct ActiveStream {
     pub chat_id: i64,
@@ -70,6 +165,192 @@ impl VoiceEngine {
 
     pub fn seed_group_call(&self, chat_id: i64, call: tl::enums::InputGroupCall) {
         self.call_cache.insert(chat_id, call);
+    }
+
+    /// Join a Telegram group/channel via public `@username`/`t.me/name` or private invite link
+    /// (`t.me/+hash`, `t.me/joinchat/hash`) across all connected assistants, caching `access_hash`.
+    pub async fn join_group_link(&self, link: &str) -> Result<GcJoinReport> {
+        let target = parse_join_target(link).ok_or_else(|| {
+            anyhow!("Invalid link. Use https://t.me/+invite, https://t.me/joinchat/..., https://t.me/username, or @username")
+        })?;
+        let indices = self.pool.all_indices();
+        if indices.is_empty() {
+            return Err(anyhow!("No assistant sessions connected. Use /connect first."));
+        }
+
+        let mut report = GcJoinReport::default();
+        for idx in indices {
+            let Some(client) = self.pool.client(idx) else {
+                continue;
+            };
+            match &target {
+                JoinTarget::Invite(hash) => {
+                    match client
+                        .invoke(&tl::functions::messages::ImportChatInvite {
+                            hash: hash.clone(),
+                        })
+                        .await
+                    {
+                        Ok(res) => {
+                            if let Some((cid, title)) = self.cache_join_result_chats(res).await {
+                                report.chat_id.get_or_insert(cid);
+                                if !title.is_empty() && report.title.is_none() {
+                                    report.title = Some(title);
+                                }
+                            }
+                            report.joined += 1;
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let up = msg.to_ascii_uppercase();
+                            if up.contains("USER_ALREADY_PARTICIPANT") {
+                                report.already += 1;
+                                if let Ok(inv) = client
+                                    .invoke(&tl::functions::messages::CheckChatInvite {
+                                        hash: hash.clone(),
+                                    })
+                                    .await
+                                {
+                                    let maybe_chat = match inv {
+                                        tl::enums::ChatInvite::Already(a) => Some(a.chat),
+                                        tl::enums::ChatInvite::Peek(p) => Some(p.chat),
+                                        _ => None,
+                                    };
+                                    if let Some(chat) = maybe_chat {
+                                        if let Some((cid, title)) = self.cache_single_chat(chat).await
+                                        {
+                                            report.chat_id.get_or_insert(cid);
+                                            if !title.is_empty() && report.title.is_none() {
+                                                report.title = Some(title);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if up.contains("INVITE_REQUEST_SENT") {
+                                report.requested += 1;
+                            } else {
+                                warn!("Assistant #{idx} ImportChatInvite failed: {msg}");
+                                report.failed.push(format!("#{idx}: {msg}"));
+                            }
+                        }
+                    }
+                }
+                JoinTarget::Username(username) => {
+                    let resolved = match client
+                        .invoke(&tl::functions::contacts::ResolveUsername {
+                            username: username.clone(),
+                            referer: None,
+                        })
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            warn!("Assistant #{idx} ResolveUsername(@{username}) failed: {msg}");
+                            report.failed.push(format!("#{idx}: {msg}"));
+                            continue;
+                        }
+                    };
+                    let tl::enums::contacts::ResolvedPeer::ResolvedPeer(rp) = resolved;
+                    let mut target_channel: Option<(i64, i64, String)> = None;
+                    for ch in rp.chats {
+                        if let tl::enums::Chat::Channel(c) = &ch {
+                            if let Some(ah) = c.access_hash {
+                                self.db.store_access_hash(c.id, ah).await;
+                                let cid = -TELEGRAM_CHANNEL_PREFIX - c.id;
+                                report.chat_id.get_or_insert(cid);
+                                if !c.title.is_empty() && report.title.is_none() {
+                                    report.title = Some(c.title.clone());
+                                }
+                                target_channel = Some((c.id, ah, c.title.clone()));
+                                break;
+                            }
+                        } else if let tl::enums::Chat::Chat(c) = &ch {
+                            report.chat_id.get_or_insert(-c.id);
+                            if !c.title.is_empty() && report.title.is_none() {
+                                report.title = Some(c.title.clone());
+                            }
+                        }
+                    }
+                    let Some((channel_id, access_hash, title)) = target_channel else {
+                        report
+                            .failed
+                            .push(format!("#{idx}: @{username} is not a public group/channel"));
+                        continue;
+                    };
+                    match client
+                        .invoke(&tl::functions::channels::JoinChannel {
+                            channel: tl::enums::InputChannel::InputChannel(
+                                tl::types::InputChannel {
+                                    channel_id,
+                                    access_hash,
+                                },
+                            ),
+                        })
+                        .await
+                    {
+                        Ok(res) => {
+                            let _ = self.cache_join_result_chats(res).await;
+                            let cid = -TELEGRAM_CHANNEL_PREFIX - channel_id;
+                            report.chat_id.get_or_insert(cid);
+                            if !title.is_empty() && report.title.is_none() {
+                                report.title = Some(title);
+                            }
+                            report.joined += 1;
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let up = msg.to_ascii_uppercase();
+                            if up.contains("USER_ALREADY_PARTICIPANT") {
+                                report.already += 1;
+                            } else if up.contains("INVITE_REQUEST_SENT") {
+                                report.requested += 1;
+                            } else {
+                                warn!("Assistant #{idx} JoinChannel(@{username}) failed: {msg}");
+                                report.failed.push(format!("#{idx}: {msg}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    async fn cache_single_chat(&self, chat: tl::enums::Chat) -> Option<(i64, String)> {
+        match chat {
+            tl::enums::Chat::Channel(c) => {
+                if let Some(ah) = c.access_hash {
+                    self.db.store_access_hash(c.id, ah).await;
+                }
+                Some((-TELEGRAM_CHANNEL_PREFIX - c.id, c.title))
+            }
+            tl::enums::Chat::Chat(c) => Some((-c.id, c.title)),
+            _ => None,
+        }
+    }
+
+    async fn cache_join_result_chats(
+        &self,
+        res: tl::enums::messages::ChatInviteJoinResult,
+    ) -> Option<(i64, String)> {
+        let tl::enums::messages::ChatInviteJoinResult::Ok(ok) = res else {
+            return None;
+        };
+        let chats = match ok.updates {
+            tl::enums::Updates::Updates(u) => u.chats,
+            tl::enums::Updates::Combined(u) => u.chats,
+            _ => Vec::new(),
+        };
+        let mut first = None;
+        for ch in chats {
+            if let Some(pair) = self.cache_single_chat(ch).await {
+                if first.is_none() {
+                    first = Some(pair);
+                }
+            }
+        }
+        first
     }
 
     pub async fn join_chat(&self, chat_id: i64) -> Result<usize> {
@@ -755,5 +1036,36 @@ mod native {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_public_and_private_join_links() {
+        assert_eq!(
+            parse_join_target("https://t.me/+AbCdEfGh123"),
+            Some(JoinTarget::Invite("AbCdEfGh123".into()))
+        );
+        assert_eq!(
+            parse_join_target("t.me/joinchat/ZzYyXx_12345?foo=bar"),
+            Some(JoinTarget::Invite("ZzYyXx_12345".into()))
+        );
+        assert_eq!(
+            parse_join_target("+InviteHash99"),
+            Some(JoinTarget::Invite("InviteHash99".into()))
+        );
+        assert_eq!(
+            parse_join_target("https://t.me/MyTestGroup/123"),
+            Some(JoinTarget::Username("MyTestGroup".into()))
+        );
+        assert_eq!(
+            parse_join_target("@MyTestGroup"),
+            Some(JoinTarget::Username("MyTestGroup".into()))
+        );
+        assert_eq!(parse_join_target("https://t.me/c/123456789/10"), None);
+        assert_eq!(parse_join_target(""), None);
     }
 }

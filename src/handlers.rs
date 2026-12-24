@@ -881,6 +881,126 @@ async fn dispatch_command(
                 )
                 .await;
         }
+        "gcjoin" | "joinlink" => {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Voice, ctx).await {
+                return;
+            }
+            let link = args.trim();
+            if link.is_empty() {
+                bot_api
+                    .send_text(
+                        chat_id,
+                        Some(msg_id),
+                        &format!(
+                            "{} <b>Usage:</b> <code>/gcjoin &lt;link or @username&gt;</code>\n\
+                             <blockquote>• Private: <code>/gcjoin https://t.me/+InviteHash</code>\n\
+                             • Legacy: <code>/gcjoin https://t.me/joinchat/Hash</code>\n\
+                             • Public: <code>/gcjoin @groupusername</code>\n\n\
+                             <i>Connects all assistants to the group &amp; caches access hash automatically.</i></blockquote>",
+                            ctx.icon("INFO")
+                        ),
+                        ctx,
+                    )
+                    .await;
+                return;
+            }
+            match state.voice.join_group_link(link).await {
+                Ok(rep) => {
+                    if let Some(cid) = rep.chat_id {
+                        let title = rep.title.as_deref().unwrap_or("");
+                        let _ = state.db.upsert_target(cid, title).await;
+                    }
+                    let head_icon = if rep.joined > 0 || rep.already > 0 {
+                        ctx.icon("CHECK")
+                    } else if rep.requested > 0 {
+                        ctx.icon("TIMER")
+                    } else {
+                        ctx.icon("WARN")
+                    };
+                    let title_line = match (&rep.title, rep.chat_id) {
+                        (Some(t), Some(cid)) => format!(
+                            "\n<b>Group:</b> {} (<code>{cid}</code>)",
+                            escape_html(t)
+                        ),
+                        (None, Some(cid)) => format!("\n<b>Group ID:</b> <code>{cid}</code>"),
+                        _ => String::new(),
+                    };
+                    let mut lines = vec![format!(
+                        "{head_icon} <b>Assistant Group Join</b>{title_line}\n\
+                         <blockquote>Joined: <code>{}</code> · Already in: <code>{}</code> · Requested: <code>{}</code>",
+                        rep.joined, rep.already, rep.requested
+                    )];
+                    if !rep.failed.is_empty() {
+                        lines.push(format!(
+                            "Failed: <code>{}</code>",
+                            escape_html(&rep.failed.join(" | "))
+                        ));
+                    }
+                    let hint = if let Some(cid) = rep.chat_id {
+                        format!(
+                            "</blockquote>\n<i>Next: Start VC, then run <code>/join {cid}</code> or <code>/settarget {cid}</code></i>"
+                        )
+                    } else if rep.requested > 0 {
+                        "</blockquote>\n<i>Join request sent — approve the assistant in the group, then run <code>/join</code>.</i>".to_string()
+                    } else {
+                        "</blockquote>".to_string()
+                    };
+                    let html = format!("{}{hint}", lines.join("\n"));
+                    let mut btns = Vec::new();
+                    if let Some(cid) = rep.chat_id {
+                        btns.push(vec![
+                            RichButton::cb_styled(
+                                ctx,
+                                Some("PLAY"),
+                                "Join VC",
+                                format!("tgt:join:{cid}"),
+                                Some(BtnStyle::Success),
+                            ),
+                            RichButton::cb_styled(
+                                ctx,
+                                Some("BROADCAST"),
+                                "Targets",
+                                "panel:targets",
+                                Some(BtnStyle::Primary),
+                            ),
+                        ]);
+                    } else {
+                        btns.push(vec![RichButton::cb_styled(
+                            ctx,
+                            Some("USERS"),
+                            "Assistants",
+                            "panel:userbots",
+                            Some(BtnStyle::Primary),
+                        )]);
+                    }
+                    let _ = bot_api
+                        .send_card(
+                            chat_id,
+                            Some(msg_id),
+                            &RichCard {
+                                html,
+                                buttons: btns,
+                                premium_used: ctx.premium,
+                            },
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    bot_api
+                        .send_text(
+                            chat_id,
+                            Some(msg_id),
+                            &format!(
+                                "{} <b>Group Join Failed:</b> <code>{}</code>",
+                                ctx.icon("CLOSE"),
+                                escape_html(&e.to_string())
+                            ),
+                            ctx,
+                        )
+                        .await;
+                }
+            }
+        }
         "join" => {
             if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Voice, ctx).await {
                 return;
@@ -1689,11 +1809,12 @@ fn format_stream_error_guide(ctx: EmojiCtx, target: i64, raw: &str) -> String {
         return format!(
             "{} <b>Assistant Not Found in Group</b>\n\
              <blockquote>Target: <code>{target}</code>\n\n\
-             <b>How to fix:</b>\n\
-             1. Add your connected <b>assistant account</b> to the group.\n\
-             2. Add the bot to the group (optional for <code>/id</code> &amp; group commands).\n\
-             3. Start a <b>Voice Chat</b> in that group.\n\
-             4. Run <code>/settarget {target}</code> and reply <code>/play</code>!</blockquote>",
+             <b>Quick Fix — join assistant with:</b>\n\
+             • <code>/gcjoin https://t.me/+InviteHash</code> <i>(private group)</i>\n\
+             • <code>/gcjoin @groupusername</code> <i>(public group)</i>\n\n\
+             <b>Then:</b>\n\
+             1. Start a <b>Voice Chat</b> in that group.\n\
+             2. Run <code>/join {target}</code> or <code>/settarget {target}</code> &amp; reply <code>/play</code>!</blockquote>",
             ctx.icon("WARN")
         );
     }

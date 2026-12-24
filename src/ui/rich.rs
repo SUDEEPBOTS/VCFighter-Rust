@@ -177,6 +177,7 @@ pub fn build_help_card(ctx: EmojiCtx) -> RichCard {
          <blockquote expandable>{mic} <b>{vc}</b>\n\
          {play} <code>/play</code> — Reply to voice/audio/video to stream\n\
          {play} <code>/join [chat_id]</code> — Connect assistants to VC\n\
+         {plus} <code>/gcjoin &lt;link|@user&gt;</code> — Join group (public/private)\n\
          {stop} <code>/leave [chat_id]</code> — Disconnect assistants\n\
          {mute} <code>/stop</code> — Stop streams &amp; clean temp files\n\
          {loop_} <code>/loop &lt;on|off&gt;</code> — Toggle continuous replay\n\
