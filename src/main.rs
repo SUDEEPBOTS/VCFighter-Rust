@@ -20,8 +20,10 @@ use crate::state::AppState;
 use crate::userbot::AssistantPool;
 use crate::voice::VoiceEngine;
 use anyhow::Result;
+use ferogram::SessionBackend;
+use ferogram_session::PersistedSession;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -54,13 +56,14 @@ async fn main() -> Result<()> {
     let voice = VoiceEngine::new(db.clone(), pool.clone());
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
-        db,
+        db: db.clone(),
         pool,
         voice,
         started_at: Instant::now(),
     });
 
-    // Spawn lightweight Axum health server.
+    // Spawn lightweight Axum health server BEFORE bot MTProto sign-in so
+    // `/health` stays alive even during Telegram FLOOD_WAIT backoff.
     let web_state = Arc::clone(&state);
     let port = cfg.port;
     tokio::spawn(async move {
@@ -72,7 +75,7 @@ async fn main() -> Result<()> {
     // Periodic cleanup of expired recordings.
     let cleanup_state = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(900));
+        let mut interval = tokio::time::interval(Duration::from_secs(900));
         loop {
             interval.tick().await;
             let removed = cleanup_state
@@ -85,22 +88,58 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Connect bot client over native Ferogram MTProto with burst-safe update queue.
+    // Restore persisted bot MTProto session from MongoDB to avoid FLOOD_WAIT on restarts.
+    let bot_id_key = cfg
+        .bot_token
+        .split(':')
+        .next()
+        .unwrap_or("default")
+        .to_string();
     let backend = Arc::new(ferogram::InMemoryBackend::new());
+    if let Some(bytes) = db.load_bot_session(&bot_id_key).await {
+        if let Ok(sess) = PersistedSession::from_bytes(&bytes) {
+            let _ = backend.save(&sess);
+            info!("Loaded persisted bot MTProto session from MongoDB (bot_id={bot_id_key})");
+        }
+    }
+
     let (client, shutdown) = ferogram::Client::builder()
         .api_id(cfg.api_id)
         .api_hash(&cfg.api_hash)
-        .session_backend(backend)
+        .session_backend(Arc::clone(&backend) as Arc<dyn SessionBackend>)
         .update_queue_capacity(4096)
         .connect()
         .await
         .map_err(|e| anyhow::anyhow!("ferogram bot connect failed: {e}"))?;
 
-    if !client.is_authorized().await.unwrap_or(false) {
-        client
-            .bot_sign_in(&cfg.bot_token)
-            .await
-            .map_err(|e| anyhow::anyhow!("ferogram bot_sign_in failed: {e}"))?;
+    // Sign in only if no valid persisted session was loaded.
+    // On FLOOD_WAIT, sleep cleanly instead of crash-looping into a longer wait.
+    loop {
+        if client.is_authorized().await.unwrap_or(false) {
+            break;
+        }
+        match client.bot_sign_in(&cfg.bot_token).await {
+            Ok(_) => {
+                if let Err(e) = client.save_session().await {
+                    warn!("bot save_session warning: {e}");
+                }
+                if let Ok(Some(sess)) = backend.load() {
+                    db.save_bot_session(&bot_id_key, sess.to_bytes()).await;
+                    info!("Persisted bot MTProto session to MongoDB (bot_id={bot_id_key})");
+                }
+                break;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if let Some(wait_sec) = parse_flood_wait(&msg) {
+                    let sleep_s = wait_sec.saturating_add(5);
+                    warn!("Bot sign-in FLOOD_WAIT ({wait_sec}s) — sleeping {sleep_s}s cleanly before retry");
+                    tokio::time::sleep(Duration::from_secs(sleep_s)).await;
+                    continue;
+                }
+                return Err(anyhow::anyhow!("ferogram bot_sign_in failed: {msg}"));
+            }
+        }
     }
 
     let me = client.get_me().await?;
@@ -120,7 +159,11 @@ async fn main() -> Result<()> {
     loop {
         tokio::select! {
             _ = &mut ctrl_c => {
-                info!("Shutdown signal received — stopping assistants and bot cleanly");
+                info!("Shutdown signal received — saving bot session and stopping cleanly");
+                let _ = bot_client.save_session().await;
+                if let Ok(Some(sess)) = backend.load() {
+                    db.save_bot_session(&bot_id_key, sess.to_bytes()).await;
+                }
                 state.pool.shutdown_all();
                 shutdown.cancel();
                 break;
@@ -128,6 +171,10 @@ async fn main() -> Result<()> {
             maybe_upd = stream.next() => {
                 let Some(upd) = maybe_upd else {
                     info!("Bot update stream ended");
+                    let _ = bot_client.save_session().await;
+                    if let Ok(Some(sess)) = backend.load() {
+                        db.save_bot_session(&bot_id_key, sess.to_bytes()).await;
+                    }
                     break;
                 };
                 match upd {
@@ -165,4 +212,33 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_flood_wait(msg: &str) -> Option<u64> {
+    if !msg.to_ascii_uppercase().contains("FLOOD_WAIT") {
+        return None;
+    }
+    let digits: String = msg
+        .split("value:")
+        .nth(1)
+        .unwrap_or(msg)
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok().or(Some(60))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flood_wait_seconds() {
+        assert_eq!(
+            parse_flood_wait("RPC 420: FLOOD_WAIT (value: 698)"),
+            Some(698)
+        );
+        assert_eq!(parse_flood_wait("unrelated error"), None);
+    }
 }

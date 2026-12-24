@@ -498,6 +498,39 @@ impl Db {
             .await;
     }
 
+    // ── Bot MTProto Session Persistence ──────────────────────────
+
+    pub async fn load_bot_session(&self, bot_id: &str) -> Option<Vec<u8>> {
+        let doc = self
+            .inner
+            .collection::<Document>("bot_sessions")
+            .find_one(doc! { "_id": bot_id })
+            .await
+            .ok()??;
+        if let Some(mongodb::bson::Bson::Binary(bin)) = doc.get("data") {
+            return Some(bin.bytes.clone());
+        }
+        None
+    }
+
+    pub async fn save_bot_session(&self, bot_id: &str, bytes: Vec<u8>) {
+        let _ = self
+            .inner
+            .collection::<Document>("bot_sessions")
+            .update_one(
+                doc! { "_id": bot_id },
+                doc! { "$set": {
+                    "data": mongodb::bson::Bson::Binary(mongodb::bson::Binary {
+                        subtype: mongodb::bson::spec::BinarySubtype::Generic,
+                        bytes,
+                    }),
+                    "updated_at": unix_now(),
+                }},
+            )
+            .with_options(UpdateOptions::builder().upsert(true).build())
+            .await;
+    }
+
     // ── Recordings cleanup ────────────────────────────────────────
 
     pub async fn cleanup_old_recordings(&self, older_than_sec: i64) -> u64 {
