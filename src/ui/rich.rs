@@ -126,28 +126,22 @@ pub fn build_start_card(
     support_url: &str,
     source_url: &str,
 ) -> RichCard {
-    let badge = if ctx.premium {
-        format!("{} <b>Premium UI Active</b>", ctx.icon("DIAMOND"))
-    } else {
-        format!("{} <b>Standard UI</b>", ctx.icon("SPARKLES"))
-    };
     let html = format!(
         "{bolt} <b>{title}</b> <code>v{ver}</code>\n\
-         <blockquote>{hi} <b>{user}</b> — native Rust Telegram Voice Chat &amp; real-time Audio DSP engine.\n\
-         {badge}</blockquote>\n\n\
+         <blockquote>{hi} <b>{user}</b>\n\
+         Native Rust voice chat &amp; real-time audio control suite.</blockquote>\n\n\
          <blockquote expandable>{cpu} <b>{sys_hdr}</b>\n\
-         ▸ {mic} <b>Mode:</b> <code>{mode}</code>\n\
-         ▸ {users} <b>Assistants Online:</b> <code>{assistants}</code>\n\
-         ▸ {sparkles} <b>Emoji Mode:</b> <code>{emode}</code>\n\
-         ▸ {sliders} <b>DSP Engine:</b> <code>In-Memory PCM + FFmpeg</code></blockquote>",
+         {mic} <b>Mode:</b> <code>{mode}</code>\n\
+         {users} <b>Assistants:</b> <code>{assistants} online</code>\n\
+         {sparkles} <b>Display:</b> <code>{emode}</code>\n\
+         {sliders} <b>Audio DSP:</b> <code>PCM + FFmpeg</code></blockquote>",
         bolt = ctx.icon("BOLT"),
-        title = escape_html(&small_caps(&format!("{bot_name} Rust"))),
+        title = escape_html(&small_caps(bot_name)),
         ver = escape_html(version),
         hi = ctx.icon("SPARKLES"),
         user = escape_html(user_name),
-        badge = badge,
         cpu = ctx.icon("CPU"),
-        sys_hdr = small_caps("LIVE STATUS"),
+        sys_hdr = small_caps("STATUS"),
         mic = ctx.icon("MIC"),
         mode = mode.as_str().to_ascii_uppercase(),
         users = ctx.icon("USERS"),
@@ -159,11 +153,11 @@ pub fn build_start_card(
     let buttons = vec![
         vec![
             RichButton::cb_styled(ctx, Some("SETTINGS"), "Control Panel", "panel:home", Some(BtnStyle::Primary)),
-            RichButton::cb_styled(ctx, Some("SLIDERS"), "DSP Studio", "panel:dsp", Some(BtnStyle::Success)),
+            RichButton::cb_styled(ctx, Some("KEY"), "Connect", "panel:connect", Some(BtnStyle::Success)),
         ],
         vec![
+            RichButton::cb(ctx, Some("SLIDERS"), "DSP Studio", "panel:dsp"),
             RichButton::cb(ctx, Some("INFO"), "Commands", "panel:help"),
-            RichButton::cb(ctx, Some("PING"), "Stats & Ping", "panel:ping"),
         ],
         vec![
             RichButton::link_styled(ctx, Some("MEGAPHONE"), "Updates", support_url, Some(BtnStyle::Primary)),
@@ -181,43 +175,96 @@ pub fn build_help_card(ctx: EmojiCtx) -> RichCard {
     let html = format!(
         "{info} <b>{hdr}</b>\n\n\
          <blockquote expandable>{mic} <b>{vc}</b>\n\
-         ▸ <code>/join [chat_id]</code> — Connect assistants to VC\n\
-         ▸ <code>/leave [chat_id]</code> — Disconnect assistants\n\
-         ▸ <code>/stop</code> — Stop active streams &amp; cleanup temp files\n\
-         ▸ <code>/loop &lt;on|off&gt;</code> — Toggle continuous replay\n\
-         ▸ <code>/dm</code> / <code>/auto</code> — Switch streaming mode</blockquote>\n\n\
+         {play} <code>/join [chat_id]</code> — Connect assistants to VC\n\
+         {stop} <code>/leave [chat_id]</code> — Disconnect assistants\n\
+         {mute} <code>/stop</code> — Stop streams &amp; clean temp files\n\
+         {loop_} <code>/loop &lt;on|off&gt;</code> — Toggle continuous replay\n\
+         {chat} <code>/dm</code> / <code>/auto</code> — Switch streaming mode</blockquote>\n\n\
          <blockquote expandable>{sliders} <b>{dsp}</b>\n\
-         ▸ <code>/dsp</code> — Open interactive DSP Studio\n\
-         ▸ <code>/preset &lt;clean|bass|max|deep|high&gt;</code> — Quick preset\n\
-         ▸ <code>/vol &lt;0.1-50&gt;</code> — Set output gain\n\
-         ▸ <code>/bass &lt;0-40&gt;</code> — Set low-shelf bass boost (dB)\n\
-         ▸ <code>/pitch &lt;normal|demon|chipmunk&gt;</code> — Pitch profile</blockquote>\n\n\
+         {eq} <code>/dsp</code> — Open interactive DSP Studio\n\
+         {star} <code>/preset &lt;clean|bass|max|deep|high&gt;</code> — Quick preset\n\
+         {vol} <code>/vol &lt;0.1-50&gt;</code> — Set output gain\n\
+         {fire} <code>/bass &lt;0-40&gt;</code> — Set low-shelf bass boost (dB)\n\
+         {music} <code>/pitch &lt;normal|demon|chipmunk&gt;</code> — Pitch profile</blockquote>\n\n\
          <blockquote expandable>{gear} <b>{ctrl}</b>\n\
-         ▸ <code>/config</code> — Full interactive control panel\n\
-         ▸ <code>/emoji &lt;auto|premium|standard&gt;</code> — Adaptive emoji mode\n\
-         ▸ <code>/stats</code> / <code>/ping</code> — Live latency &amp; system stats\n\
-         ▸ <code>/id</code> — Your ID, Chat ID &amp; Premium status\n\
-         ▸ <code>/targets</code> — Saved target voice chats</blockquote>\n\n\
+         {settings} <code>/config</code> — Full interactive Control Center\n\
+         {diamond} <code>/emoji &lt;auto|premium|standard&gt;</code> — Adaptive emoji mode\n\
+         {ping} <code>/stats</code> / <code>/ping</code> — Live latency &amp; system stats\n\
+         {user} <code>/id</code> — Your ID, Chat ID &amp; Premium status\n\
+         {bcast} <code>/targets</code> — Saved target voice chats</blockquote>\n\n\
          <blockquote expandable>{shield} <b>{admin}</b>\n\
-         ▸ <code>/userbots</code> — Connected assistant pool &amp; RTT\n\
-         ▸ <code>/addub &lt;session&gt;</code> — Hot-add assistant session\n\
-         ▸ <code>/delub &lt;index&gt;</code> — Disconnect &amp; remove assistant\n\
-         ▸ <code>/addsudo &lt;id|reply&gt;</code> / <code>/delsudo</code> / <code>/sudolist</code></blockquote>",
+         {key} <code>/connect</code> — Add assistant (Manual / Phone OTP)\n\
+         {users} <code>/userbots</code> — Assistant pool, RTT &amp; Logout\n\
+         {plus} <code>/addub &lt;session&gt;</code> — Hot-add Pyrogram v2 session\n\
+         {trash} <code>/delub &lt;index&gt;</code> — Remove assistant session\n\
+         {crown} <code>/addsudo</code> / <code>/delsudo</code> / <code>/sudolist</code></blockquote>",
         info = ctx.icon("INFO"),
         hdr = small_caps("COMMAND REFERENCE"),
         mic = ctx.icon("MIC"),
         vc = small_caps("VOICE CONTROLS"),
+        play = ctx.icon("PLAY"),
+        stop = ctx.icon("STOP"),
+        mute = ctx.icon("MUTE"),
+        loop_ = ctx.icon("LOOP"),
+        chat = ctx.icon("CHAT"),
         sliders = ctx.icon("SLIDERS"),
         dsp = small_caps("AUDIO DSP"),
+        eq = ctx.icon("EQUALIZER"),
+        star = ctx.icon("STAR"),
+        vol = ctx.icon("VOLUME_UP"),
+        fire = ctx.icon("FIRE"),
+        music = ctx.icon("MUSIC"),
         gear = ctx.icon("SETTINGS"),
         ctrl = small_caps("PANELS & TELEMETRY"),
+        settings = ctx.icon("GEAR"),
+        diamond = ctx.icon("DIAMOND"),
+        ping = ctx.icon("PING"),
+        user = ctx.icon("USER"),
+        bcast = ctx.icon("BROADCAST"),
         shield = ctx.icon("SHIELD"),
         admin = small_caps("OWNER CONTROLS"),
+        key = ctx.icon("KEY"),
+        users = ctx.icon("USERS"),
+        plus = ctx.icon("PLUS"),
+        trash = ctx.icon("TRASH"),
+        crown = ctx.icon("CROWN"),
     );
     let buttons = vec![vec![
         RichButton::cb_styled(ctx, Some("BACK"), "Back", "panel:home", Some(BtnStyle::Primary)),
+        RichButton::cb_styled(ctx, Some("KEY"), "Connect", "panel:connect", Some(BtnStyle::Success)),
         RichButton::cb_styled(ctx, Some("CLOSE"), "Close", "panel:close", Some(BtnStyle::Danger)),
     ]];
+    RichCard {
+        html,
+        buttons,
+        premium_used: ctx.premium,
+    }
+}
+
+pub fn build_connect_card(ctx: EmojiCtx) -> RichCard {
+    let html = format!(
+        "{key} <b>{hdr}</b>\n\n\
+         <blockquote>{bolt} Choose how you want to connect an assistant userbot:\n\n\
+         {doc} <b>Add Manually</b> — Paste an existing Pyrogram v2 string session.\n\
+         {phone} <b>Add by Number</b> — Sign in via Phone + OTP (+ 2FA) using <code>tgtools.dpdns.org</code> to generate &amp; connect automatically.</blockquote>\n\
+         <i>{shield} Owner-only · Private DM only · Sensitive messages are auto-deleted.</i>",
+        key = ctx.icon("KEY"),
+        hdr = small_caps("CONNECT ASSISTANT"),
+        bolt = ctx.icon("BOLT"),
+        doc = ctx.icon("BOX"),
+        phone = ctx.icon("SEND"),
+        shield = ctx.icon("SHIELD"),
+    );
+    let buttons = vec![
+        vec![
+            RichButton::cb_styled(ctx, Some("BOX"), "Add Manually", "connect:manual", Some(BtnStyle::Primary)),
+            RichButton::cb_styled(ctx, Some("SEND"), "Add by Number", "connect:phone", Some(BtnStyle::Success)),
+        ],
+        vec![
+            RichButton::cb(ctx, Some("USERS"), "Assistants", "panel:userbots"),
+            RichButton::cb_styled(ctx, Some("BACK"), "Back", "panel:home", Some(BtnStyle::Danger)),
+        ],
+    ];
     RichCard {
         html,
         buttons,
@@ -237,11 +284,11 @@ pub fn build_config_card(
     let (m_cnt, s_cnt, h_cnt) = pack_counts();
     let html = format!(
         "{gear} <b>{hdr}</b>\n\n\
-         <blockquote>▸ {mic} <b>Mode:</b> <code>{mode}</code> · <b>Loop:</b> <code>{lp}</code>\n\
-         ▸ {sliders} <b>DSP Profile:</b> <code>{profile}</code>\n\
-         ▸ {vol} <b>Stream:</b> <code>{stype}</code> / <code>{qual}</code>\n\
-         ▸ {sparkles} <b>Emoji Mode:</b> <code>{emode}</code> ({active_ui})\n\
-         ▸ {users} <b>Assistants:</b> <code>{assistants_online}</code> online · <code>{targets_count}</code> targets</blockquote>\n\
+         <blockquote>{mic} <b>Mode:</b> <code>{mode}</code> · <b>Loop:</b> <code>{lp}</code>\n\
+         {sliders} <b>DSP Profile:</b> <code>{profile}</code>\n\
+         {vol} <b>Stream:</b> <code>{stype}</code> / <code>{qual}</code>\n\
+         {sparkles} <b>Emoji Mode:</b> <code>{emode}</code> ({active_ui})\n\
+         {users} <b>Assistants:</b> <code>{assistants_online}</code> online · <code>{targets_count}</code> targets</blockquote>\n\
          <blockquote expandable>{star} <b>Emoji Packs Loaded:</b>\n\
          Musiciconis: <code>{m_cnt}</code> · StatusPackNew: <code>{s_cnt}</code> · SoLo_HaMiD: <code>{h_cnt}</code>\n\
          Premium users automatically see custom emojis; normal users see clean Unicode.</blockquote>",
@@ -272,7 +319,11 @@ pub fn build_config_card(
         ],
         vec![
             RichButton::cb_styled(ctx, Some("SLIDERS"), "DSP Studio", "panel:dsp", Some(BtnStyle::Primary)),
-            RichButton::cb_styled(ctx, Some("VOLUME_UP"), "Audio Engine", "panel:audio", Some(BtnStyle::Primary)),
+            RichButton::cb_styled(ctx, Some("VOLUME_UP"), "Audio Settings", "panel:audio", Some(BtnStyle::Primary)),
+        ],
+        vec![
+            RichButton::cb_styled(ctx, Some("KEY"), "Connect", "panel:connect", Some(BtnStyle::Success)),
+            RichButton::cb(ctx, Some("USERS"), "Assistants", "panel:userbots"),
         ],
         vec![
             RichButton::cb(
@@ -283,10 +334,7 @@ pub fn build_config_card(
             ),
             RichButton::cb(ctx, Some("PING"), "Telemetry", "panel:ping"),
         ],
-        vec![
-            RichButton::cb(ctx, Some("USERS"), "Userbots", "panel:userbots"),
-            RichButton::cb_styled(ctx, Some("CLOSE"), "Close", "panel:close", Some(BtnStyle::Danger)),
-        ],
+        vec![RichButton::cb_styled(ctx, Some("CLOSE"), "Close", "panel:close", Some(BtnStyle::Danger))],
     ];
     RichCard {
         html,
@@ -299,15 +347,15 @@ pub fn build_dsp_card(ctx: EmojiCtx, dsp: &DspSettings) -> RichCard {
     let on = |b: bool| if b { "ON" } else { "OFF" };
     let html = format!(
         "{sl} <b>{hdr}</b>\n\n\
-         <blockquote>▸ {vol} <b>Volume:</b> <code>{v:.1}x</code>\n\
-         ▸ {fire} <b>Bass EQ:</b> <code>+{bass} dB</code>\n\
-         ▸ {mic} <b>Pitch:</b> <code>{pitch}</code>\n\
-         ▸ {check} <b>Compressor:</b> <code>{comp}</code>\n\
-         ▸ {shield} <b>Limiter (-0.5dB):</b> <code>{lim}</code>\n\
-         ▸ {loop_} <b>Echo:</b> <code>{echo}</code></blockquote>\n\
+         <blockquote>{vol} <b>Volume:</b> <code>{v:.1}x</code>\n\
+         {fire} <b>Bass EQ:</b> <code>+{bass} dB</code>\n\
+         {mic} <b>Pitch:</b> <code>{pitch}</code>\n\
+         {check} <b>Compressor:</b> <code>{comp}</code>\n\
+         {shield} <b>Limiter (-0.5dB):</b> <code>{lim}</code>\n\
+         {loop_} <b>Echo:</b> <code>{echo}</code></blockquote>\n\
          <i>Active Profile:</i> <b>{prof}</b>",
         sl = ctx.icon("SLIDERS"),
-        hdr = small_caps("REAL-TIME DSP STUDIO"),
+        hdr = small_caps("AUDIO DSP"),
         vol = ctx.icon("VOLUME_UP"),
         v = dsp.volume,
         fire = ctx.icon("FIRE"),
@@ -383,14 +431,18 @@ pub fn build_audio_card(ctx: EmojiCtx, call: &CallSettings) -> RichCard {
     let lp = if call.loop_enabled { "ON" } else { "OFF" };
     let html = format!(
         "{vol} <b>{hdr}</b>\n\n\
-         <blockquote>▸ <b>Stream Type:</b> <code>{st}</code>\n\
-         ▸ <b>Quality Tier:</b> <code>{q}</code>\n\
-         ▸ <b>Noise Suppression:</b> <code>{ns}</code>\n\
-         ▸ <b>Auto Loop:</b> <code>{lp}</code></blockquote>",
+         <blockquote>{music} <b>Stream Type:</b> <code>{st}</code>\n\
+         {star} <b>Quality Tier:</b> <code>{q}</code>\n\
+         {shield} <b>Noise Suppression:</b> <code>{ns}</code>\n\
+         {loop_} <b>Auto Loop:</b> <code>{lp}</code></blockquote>",
         vol = ctx.icon("VOLUME_UP"),
-        hdr = small_caps("AUDIO ENGINE SETTINGS"),
+        hdr = small_caps("AUDIO SETTINGS"),
+        music = ctx.icon("MUSIC"),
         st = escape_html(&call.stream_type.to_ascii_uppercase()),
+        star = ctx.icon("STAR"),
         q = escape_html(&call.quality.to_ascii_uppercase()),
+        shield = ctx.icon("SHIELD"),
+        loop_ = ctx.icon("LOOP"),
     );
     let buttons = vec![
         vec![
@@ -475,14 +527,14 @@ pub fn build_ping_card(
     let (m_cnt, s_cnt, h_cnt) = pack_counts();
     let html = format!(
         "{ping} <b>{hdr}</b>\n\n\
-         <blockquote>▸ {bolt} <b>Bot MTProto RTT:</b> <code>{bot_rtt_ms} ms</code>\n\
-         ▸ {db} <b>MongoDB Ping:</b> <code>{db_rtt_ms} ms</code>\n\
-         ▸ {users} <b>Assistants Online:</b> <code>{assistants_online}</code>\n\
-         ▸ {mic} <b>Active Streams:</b> <code>{active_calls}</code> · <b>Targets:</b> <code>{targets_count}</code>\n\
-         ▸ {crown} <b>Sudo Users:</b> <code>{sudo_count}</code>\n\
-         ▸ {cpu} <b>RAM Usage:</b> <code>{mem_used_mb} MB</code>\n\
-         ▸ {timer} <b>Uptime:</b> <code>{hrs}h {mins}m {secs}s</code>\n\
-         ▸ {sparkles} <b>Emoji Registry:</b> <code>{}</code> ({m_cnt}M/{s_cnt}S/{h_cnt}H)</blockquote>",
+         <blockquote>{bolt} <b>Bot MTProto RTT:</b> <code>{bot_rtt_ms} ms</code>\n\
+         {db} <b>MongoDB Ping:</b> <code>{db_rtt_ms} ms</code>\n\
+         {users} <b>Assistants Online:</b> <code>{assistants_online}</code>\n\
+         {mic} <b>Active Streams:</b> <code>{active_calls}</code> · <b>Targets:</b> <code>{targets_count}</code>\n\
+         {crown} <b>Sudo Users:</b> <code>{sudo_count}</code>\n\
+         {cpu} <b>RAM Usage:</b> <code>{mem_used_mb} MB</code>\n\
+         {timer} <b>Uptime:</b> <code>{hrs}h {mins}m {secs}s</code>\n\
+         {sparkles} <b>Emoji Registry:</b> <code>{}</code> ({m_cnt}M/{s_cnt}S/{h_cnt}H)</blockquote>",
         m_cnt + s_cnt + h_cnt,
         ping = ctx.icon("PING"),
         hdr = small_caps("LIVE TELEMETRY"),
@@ -506,21 +558,60 @@ pub fn build_ping_card(
     }
 }
 
-pub fn build_userbots_card(ctx: EmojiCtx, lines: &[String]) -> RichCard {
-    let body = if lines.is_empty() {
-        "<i>No assistant sessions connected yet. Use <code>/addub &lt;session&gt;</code>.</i>".to_string()
+/// Render the assistant pool panel with per-assistant tap-to-Logout buttons and a Connect button.
+pub fn build_userbots_card(
+    ctx: EmojiCtx,
+    summaries: &[(usize, u64, u8, u64, bool)],
+) -> RichCard {
+    let body = if summaries.is_empty() {
+        format!(
+            "{} <i>No assistant sessions connected yet. Tap <b>Connect</b> below to add one.</i>",
+            ctx.icon("INFO")
+        )
     } else {
-        lines.join("\n")
+        summaries
+            .iter()
+            .map(|(idx, uid, dc, rtt, ok)| {
+                let st = if *ok {
+                    format!("{} ONLINE", ctx.icon("CHECK"))
+                } else {
+                    format!("{} OFFLINE", ctx.icon("WARN"))
+                };
+                format!(
+                    "{st} <b>#{idx}</b> · DC{dc} · id <code>{uid}</code> · <code>{rtt} ms</code>"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     let html = format!(
         "{users} <b>{hdr}</b>\n\n<blockquote>{body}</blockquote>",
         users = ctx.icon("USERS"),
         hdr = small_caps("ASSISTANT POOL"),
     );
-    let buttons = vec![vec![
-        RichButton::cb_styled(ctx, Some("REFRESH"), "Refresh", "panel:userbots", Some(BtnStyle::Success)),
-        RichButton::cb_styled(ctx, Some("BACK"), "Back", "panel:home", Some(BtnStyle::Primary)),
-    ]];
+
+    let mut buttons: Keyboard = Vec::new();
+    for (idx, uid, _, _, _) in summaries {
+        buttons.push(vec![RichButton::cb_styled(
+            ctx,
+            Some("TRASH"),
+            format!("Logout #{idx} ({uid})"),
+            format!("ub:logout:{idx}"),
+            Some(BtnStyle::Danger),
+        )]);
+    }
+    buttons.push(vec![
+        RichButton::cb_styled(ctx, Some("KEY"), "Connect", "panel:connect", Some(BtnStyle::Success)),
+        RichButton::cb_styled(ctx, Some("REFRESH"), "Refresh", "panel:userbots", Some(BtnStyle::Primary)),
+    ]);
+    buttons.push(vec![RichButton::cb_styled(
+        ctx,
+        Some("BACK"),
+        "Back",
+        "panel:home",
+        None,
+    )]);
+
     RichCard {
         html,
         buttons,
@@ -542,11 +633,26 @@ mod tests {
     }
 
     #[test]
+    fn help_card_contains_premium_emojis_when_enabled() {
+        let p = build_help_card(EmojiCtx::new(true));
+        let n = build_help_card(EmojiCtx::new(false));
+        assert!(p.html.matches("<tg-emoji ").count() >= 15);
+        assert!(!n.html.contains("<tg-emoji "));
+    }
+
+    #[test]
+    fn userbots_card_renders_logout_buttons() {
+        let card = build_userbots_card(EmojiCtx::new(true), &[(1, 8841584931, 5, 4, true)]);
+        assert_eq!(card.buttons[0][0].callback_data.as_deref(), Some("ub:logout:1"));
+        assert_eq!(card.buttons[0][0].style, Some(BtnStyle::Danger));
+    }
+
+    #[test]
     fn normal_user_card_has_zero_custom_emoji_ids() {
         let card = build_start_card(
             EmojiCtx::new(false),
             "VCFighter",
-            "0.1.0",
+            "0.2.0",
             "User",
             StreamMode::Dm,
             EmojiMode::Auto,
@@ -563,19 +669,9 @@ mod tests {
     }
 
     #[test]
-    fn premium_start_card_includes_styles_and_custom_emoji_ids() {
-        let card = build_start_card(
-            EmojiCtx::new(true),
-            "VCFighter",
-            "0.1.0",
-            "VIP",
-            StreamMode::Dm,
-            EmojiMode::Auto,
-            2,
-            "https://t.me/heartstealer_x",
-            "https://github.com/SUDEEPBOTS/VCFighter-Rust",
-        );
-        assert_eq!(card.buttons[0][0].style, Some(BtnStyle::Primary));
-        assert!(card.buttons[0][0].icon_custom_emoji_id.is_some());
+    fn connect_card_has_manual_and_phone_buttons() {
+        let card = build_connect_card(EmojiCtx::new(true));
+        assert_eq!(card.buttons[0][0].callback_data.as_deref(), Some("connect:manual"));
+        assert_eq!(card.buttons[0][1].callback_data.as_deref(), Some("connect:phone"));
     }
 }

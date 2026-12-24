@@ -280,6 +280,38 @@ impl VoiceEngine {
         }
     }
 
+    /// Stop and forget all streams/joins belonging to a disconnected/logged-out assistant.
+    pub async fn purge_assistant(&self, assistant_index: usize) {
+        let keys: Vec<(i64, usize)> = self
+            .active
+            .iter()
+            .filter(|e| e.key().1 == assistant_index)
+            .map(|e| *e.key())
+            .collect();
+        for key in keys {
+            if let Some((_, st)) = self.active.remove(&key) {
+                #[cfg(feature = "voice-native")]
+                if let Some(h) = self.handles.get(&assistant_index) {
+                    let _ = h.stop(ntg_chat_id(st.chat_id)).await;
+                }
+                if let Some(fp) = st.filtered_path {
+                    let _ = tokio::fs::remove_file(fp).await;
+                }
+            }
+        }
+        let jkeys: Vec<(i64, usize)> = self
+            .joined
+            .iter()
+            .filter(|e| e.key().1 == assistant_index)
+            .map(|e| *e.key())
+            .collect();
+        for k in jkeys {
+            self.joined.remove(&k);
+        }
+        #[cfg(feature = "voice-native")]
+        self.handles.remove(&assistant_index);
+    }
+
     async fn resolve_group_call(
         &self,
         client: &ferogram::Client,

@@ -99,6 +99,38 @@ impl AssistantPool {
         self.infos.remove(&index).map(|(_, info)| info.session_string.clone())
     }
 
+    /// Gracefully call MTProto `auth.LogOut`, disconnect, and remove an assistant session.
+    pub async fn logout_index(&self, index: usize) -> Option<String> {
+        if let Some(client) = self.client(index) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.invoke(&ferogram_tl_types::functions::auth::LogOut {}),
+            )
+            .await;
+        }
+        self.remove_index(index)
+    }
+
+    /// Return `(index, user_id, dc_id, rtt_ms, healthy)` sorted by pool index.
+    pub fn list_summary(&self) -> Vec<(usize, u64, u8, u64, bool)> {
+        let mut out: Vec<(usize, u64, u8, u64, bool)> = self
+            .infos
+            .iter()
+            .map(|e| {
+                let i = e.value();
+                (
+                    i.index,
+                    i.user_id.load(Ordering::Relaxed),
+                    i.dc_id,
+                    i.rtt_ms.load(Ordering::Relaxed),
+                    i.healthy.load(Ordering::Relaxed),
+                )
+            })
+            .collect();
+        out.sort_by_key(|t| t.0);
+        out
+    }
+
     async fn connect_one(
         &self,
         index: usize,

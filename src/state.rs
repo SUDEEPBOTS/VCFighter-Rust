@@ -2,6 +2,7 @@
 
 use crate::config::AppConfig;
 use crate::db::Db;
+use crate::tgtools::TgToolsClient;
 use crate::userbot::AssistantPool;
 use crate::voice::VoiceEngine;
 use std::time::Instant;
@@ -11,6 +12,7 @@ pub struct AppState {
     pub db: Db,
     pub pool: AssistantPool,
     pub voice: VoiceEngine,
+    pub tgtools: TgToolsClient,
     pub started_at: Instant,
 }
 

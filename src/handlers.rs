@@ -1,13 +1,15 @@
-//! Command router, inline panel callback controller, and adaptive Premium emoji resolver.
+//! Command router, interactive Connect wizard (`Manual` + `tgtools.dpdns.org` Phone/OTP/2FA),
+//! inline panel callbacks, and adaptive Premium emoji resolver.
 
 use crate::bot_api::BotApi;
 use crate::config::{DspSettings, EmojiMode, PitchMode, StreamMode};
 use crate::db::{unix_now, UserbotRecord};
 use crate::state::AppState;
+use crate::tgtools::VerifyOutcome;
 use crate::ui::emoji::{escape_html, EmojiCtx};
 use crate::ui::rich::{
-    build_audio_card, build_config_card, build_dsp_card, build_help_card, build_ping_card,
-    build_start_card, build_userbots_card,
+    build_audio_card, build_config_card, build_connect_card, build_dsp_card, build_help_card,
+    build_ping_card, build_start_card, build_userbots_card, BtnStyle, RichButton, RichCard,
 };
 use dashmap::DashMap;
 use ferogram_tl_types as tl;
@@ -19,9 +21,21 @@ use sysinfo::{Pid, System};
 use tracing::{info, warn};
 
 const USER_CACHE_TTL: Duration = Duration::from_secs(600);
+const CONNECT_TTL: Duration = Duration::from_secs(600);
 
 /// Cached `(is_premium, display_name, fetched_at)` keyed by Telegram `user_id`.
 static USER_CACHE: Lazy<DashMap<i64, (bool, String, Instant)>> = Lazy::new(DashMap::new);
+
+#[derive(Debug, Clone)]
+enum ConnectStep {
+    AwaitManualSession,
+    AwaitPhone,
+    AwaitOtp { session_token: String },
+    Await2fa { session_token: String },
+}
+
+/// Active interactive Connect wizard state per owner DM `user_id`.
+static CONNECT_FLOWS: Lazy<DashMap<i64, (ConnectStep, Instant)>> = Lazy::new(DashMap::new);
 
 pub fn peer_to_bot_api_id(peer: &tl::enums::Peer) -> i64 {
     match peer {
@@ -69,6 +83,89 @@ async fn emoji_ctx_for(state: &AppState, user_is_premium: bool) -> EmojiCtx {
     EmojiCtx::new(settings.emoji_mode.should_use_premium(user_is_premium))
 }
 
+fn cancel_card(ctx: EmojiCtx, html: String) -> RichCard {
+    RichCard {
+        html,
+        buttons: vec![vec![RichButton::cb_styled(
+            ctx,
+            Some("CLOSE"),
+            "Cancel",
+            "connect:cancel",
+            Some(BtnStyle::Danger),
+        )]],
+        premium_used: ctx.premium,
+    }
+}
+
+async fn clear_connect_flow(state: &AppState, user_id: i64) {
+    if let Some((_, (step, _))) = CONNECT_FLOWS.remove(&user_id) {
+        match step {
+            ConnectStep::AwaitOtp { session_token }
+            | ConnectStep::Await2fa { session_token } => {
+                state.tgtools.cancel(&session_token).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn finalize_assistant_session(
+    bot_api: &BotApi,
+    state: &AppState,
+    chat_id: i64,
+    sender_id: i64,
+    session_str: &str,
+    ctx: EmojiCtx,
+) {
+    match state
+        .pool
+        .add_session(session_str, state.cfg.api_id, &state.cfg.api_hash)
+        .await
+    {
+        Ok((idx, uid, dc, rtt)) => {
+            let _ = state
+                .db
+                .save_userbot(&UserbotRecord {
+                    session_string: session_str.trim().to_string(),
+                    phone: String::new(),
+                    added_by: sender_id,
+                    added_at: unix_now(),
+                    active: true,
+                })
+                .await;
+            let card = RichCard {
+                html: format!(
+                    "{} <b>Assistant Connected</b>\n<blockquote>{} <b>Slot:</b> <code>#{idx}</code>\n{} <b>User ID:</b> <code>{uid}</code>\n{} <b>DC{dc}:</b> <code>{rtt} ms</code></blockquote>",
+                    ctx.icon("CHECK"),
+                    ctx.icon("BOT"),
+                    ctx.icon("USER"),
+                    ctx.icon("PING"),
+                ),
+                buttons: vec![vec![
+                    RichButton::cb_styled(ctx, Some("USERS"), "Assistants", "panel:userbots", Some(BtnStyle::Primary)),
+                    RichButton::cb_styled(ctx, Some("KEY"), "Connect Another", "panel:connect", Some(BtnStyle::Success)),
+                ]],
+                premium_used: ctx.premium,
+            };
+            let _ = bot_api.send_card(chat_id, None, &card).await;
+        }
+        Err(e) => {
+            bot_api
+                .send_text(
+                    chat_id,
+                    None,
+                    &format!(
+                        "{} Failed to connect assistant: <code>{}</code>",
+                        ctx.icon("CLOSE"),
+                        escape_html(&e.to_string())
+                    ),
+                    ctx,
+                )
+                .await;
+        }
+    }
+}
+
 pub async fn handle_new_message(
     bot_client: Arc<ferogram::Client>,
     bot_api: BotApi,
@@ -99,7 +196,7 @@ pub async fn handle_new_message(
     let (user_premium, user_name) = resolve_user_meta(&bot_client, sender_id).await;
     let ctx = emoji_ctx_for(&state, user_premium).await;
 
-    // Handle commands
+    // Handle commands first (including /cancel).
     if let Some(text) = raw_msg.text() {
         if let Some((cmd, args)) = parse_command(text) {
             dispatch_command(
@@ -121,7 +218,27 @@ pub async fn handle_new_message(
         }
     }
 
-    // Handle DM voice/audio streaming when in DM mode
+    // Interactive DM Connect wizard steps (owner-only).
+    if is_private && state.is_owner(sender_id).await {
+        if let Some(text) = raw_msg.text() {
+            let maybe_step = CONNECT_FLOWS.get(&sender_id).and_then(|e| {
+                let (step, at) = e.value();
+                if at.elapsed() < CONNECT_TTL {
+                    Some(step.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(step) = maybe_step {
+                handle_connect_input(&bot_api, &state, chat_id, sender_id, msg_id, text, step, ctx)
+                    .await;
+                return;
+            }
+            CONNECT_FLOWS.remove(&sender_id);
+        }
+    }
+
+    // Handle DM voice/audio streaming when in DM mode.
     if is_private && state.is_authorized(sender_id).await {
         let settings = state.db.settings().await;
         if settings.mode == StreamMode::Dm && is_audio_media(&raw_msg) {
@@ -177,7 +294,7 @@ pub async fn handle_new_message(
                             chat_id,
                             Some(msg_id),
                             &format!(
-                                "{} Streaming audio in <code>{target}</code> via <b>{n}</b> assistant(s) (DSP: <code>{}</code> · Loop: <code>{}</code>)",
+                                "{} Streaming in <code>{target}</code> via <b>{n}</b> assistant(s) (DSP: <code>{}</code> · Loop: <code>{}</code>)",
                                 ctx.icon("CHECK"),
                                 dsp.profile_name(),
                                 if loop_on { "ON" } else { "OFF" }
@@ -199,6 +316,160 @@ pub async fn handle_new_message(
                             ctx,
                         )
                         .await;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_connect_input(
+    bot_api: &BotApi,
+    state: &AppState,
+    chat_id: i64,
+    sender_id: i64,
+    msg_id: i32,
+    raw_text: &str,
+    step: ConnectStep,
+    ctx: EmojiCtx,
+) {
+    let text = raw_text.trim();
+    match step {
+        ConnectStep::AwaitManualSession => {
+            CONNECT_FLOWS.remove(&sender_id);
+            bot_api.delete_message(chat_id, msg_id).await;
+            finalize_assistant_session(bot_api, state, chat_id, sender_id, text, ctx).await;
+        }
+        ConnectStep::AwaitPhone => {
+            let phone = text.replace([' ', '-'], "");
+            if !phone.starts_with('+') || phone.len() < 8 {
+                let c = cancel_card(
+                    ctx,
+                    format!(
+                        "{} Please enter a valid phone number with country code, e.g. <code>+919876543210</code>.",
+                        ctx.icon("WARN")
+                    ),
+                );
+                let _ = bot_api.send_card(chat_id, None, &c).await;
+                return;
+            }
+            match state.tgtools.send_code(&phone).await {
+                Ok(session_token) => {
+                    CONNECT_FLOWS.insert(
+                        sender_id,
+                        (ConnectStep::AwaitOtp { session_token }, Instant::now()),
+                    );
+                    let c = cancel_card(
+                        ctx,
+                        format!(
+                            "{} <b>OTP Sent</b>\n<blockquote>{} Enter the verification code sent to your Telegram app for <code>{}</code>.\n(Spaces are fine, e.g. <code>1 2 3 4 5</code>)</blockquote>",
+                            ctx.icon("SEND"),
+                            ctx.icon("KEY"),
+                            escape_html(&phone)
+                        ),
+                    );
+                    let _ = bot_api.send_card(chat_id, None, &c).await;
+                }
+                Err(e) => {
+                    CONNECT_FLOWS.remove(&sender_id);
+                    bot_api
+                        .send_text(
+                            chat_id,
+                            None,
+                            &format!(
+                                "{} Could not send OTP: <code>{}</code>",
+                                ctx.icon("CLOSE"),
+                                escape_html(&e.to_string())
+                            ),
+                            ctx,
+                        )
+                        .await;
+                }
+            }
+        }
+        ConnectStep::AwaitOtp { session_token } => {
+            bot_api.delete_message(chat_id, msg_id).await;
+            match state.tgtools.verify_code(&session_token, text).await {
+                Ok(VerifyOutcome::TwoFactorRequired { session_token: tok2 }) => {
+                    CONNECT_FLOWS.insert(
+                        sender_id,
+                        (ConnectStep::Await2fa { session_token: tok2 }, Instant::now()),
+                    );
+                    let c = cancel_card(
+                        ctx,
+                        format!(
+                            "{} <b>2FA Password Required</b>\n<blockquote>{} Send your Telegram cloud password to finish signing in. (It will be auto-deleted.)</blockquote>",
+                            ctx.icon("LOCK"),
+                            ctx.icon("SHIELD")
+                        ),
+                    );
+                    let _ = bot_api.send_card(chat_id, None, &c).await;
+                }
+                Ok(VerifyOutcome::Completed {
+                    pyrogram_v2_session, ..
+                }) => {
+                    CONNECT_FLOWS.remove(&sender_id);
+                    finalize_assistant_session(
+                        bot_api,
+                        state,
+                        chat_id,
+                        sender_id,
+                        &pyrogram_v2_session,
+                        ctx,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    let c = cancel_card(
+                        ctx,
+                        format!(
+                            "{} OTP verification failed: <code>{}</code>\nTry sending the code again or tap Cancel.",
+                            ctx.icon("CLOSE"),
+                            escape_html(&e.to_string())
+                        ),
+                    );
+                    let _ = bot_api.send_card(chat_id, None, &c).await;
+                }
+            }
+        }
+        ConnectStep::Await2fa { session_token } => {
+            bot_api.delete_message(chat_id, msg_id).await;
+            match state.tgtools.verify_2fa(&session_token, text).await {
+                Ok(VerifyOutcome::Completed {
+                    pyrogram_v2_session, ..
+                }) => {
+                    CONNECT_FLOWS.remove(&sender_id);
+                    finalize_assistant_session(
+                        bot_api,
+                        state,
+                        chat_id,
+                        sender_id,
+                        &pyrogram_v2_session,
+                        ctx,
+                    )
+                    .await;
+                }
+                Ok(VerifyOutcome::TwoFactorRequired { session_token: tok2 }) => {
+                    CONNECT_FLOWS.insert(
+                        sender_id,
+                        (ConnectStep::Await2fa { session_token: tok2 }, Instant::now()),
+                    );
+                    let c = cancel_card(
+                        ctx,
+                        format!("{} Incorrect 2FA password. Try again or tap Cancel.", ctx.icon("WARN")),
+                    );
+                    let _ = bot_api.send_card(chat_id, None, &c).await;
+                }
+                Err(e) => {
+                    let c = cancel_card(
+                        ctx,
+                        format!(
+                            "{} 2FA failed: <code>{}</code>\nTry again or tap Cancel.",
+                            ctx.icon("CLOSE"),
+                            escape_html(&e.to_string())
+                        ),
+                    );
+                    let _ = bot_api.send_card(chat_id, None, &c).await;
                 }
             }
         }
@@ -242,6 +513,27 @@ async fn dispatch_command(
         "help" => {
             let _ = bot_api.send_card(chat_id, Some(msg_id), &build_help_card(ctx)).await;
         }
+        "cancel" => {
+            clear_connect_flow(state, sender_id).await;
+            bot_api
+                .send_text(chat_id, Some(msg_id), &format!("{} Active flow cancelled.", ctx.icon("CHECK")), ctx)
+                .await;
+        }
+        "connect" => {
+            if !state.is_owner(sender_id).await {
+                bot_api
+                    .send_text(chat_id, Some(msg_id), &format!("{} Owner only.", ctx.icon("LOCK")), ctx)
+                    .await;
+                return;
+            }
+            if !is_private {
+                bot_api
+                    .send_text(chat_id, Some(msg_id), &format!("{} Please use <code>/connect</code> in private DM.", ctx.icon("SHIELD")), ctx)
+                    .await;
+                return;
+            }
+            let _ = bot_api.send_card(chat_id, Some(msg_id), &build_connect_card(ctx)).await;
+        }
         "ping" | "stats" => {
             let card = build_live_ping(bot_client, state, ctx).await;
             let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
@@ -253,9 +545,12 @@ async fn dispatch_command(
                     chat_id,
                     Some(msg_id),
                     &format!(
-                        "{} <b>Identity</b>\n<blockquote>▸ <b>User ID:</b> <code>{sender_id}</code> ({badge})\n▸ <b>Chat ID:</b> <code>{chat_id}</code>\n▸ <b>UI Rendering:</b> <code>{}</code></blockquote>",
+                        "{} <b>Identity</b>\n<blockquote>{} <b>User ID:</b> <code>{sender_id}</code> ({badge})\n{} <b>Chat ID:</b> <code>{chat_id}</code>\n{} <b>Display:</b> <code>{}</code></blockquote>",
                         ctx.icon("USER"),
-                        if ctx.premium { "Custom Premium Emoji" } else { "Standard Unicode" }
+                        ctx.icon("DOT_WHITE"),
+                        ctx.icon("CHAT"),
+                        ctx.icon("SPARKLES"),
+                        if ctx.premium { "Custom Emoji" } else { "Unicode" }
                     ),
                     ctx,
                 )
@@ -290,7 +585,7 @@ async fn dispatch_command(
                 .send_text(
                     chat_id,
                     Some(msg_id),
-                    &format!("{} Volume set to <code>{:.1}x</code> (Profile: <b>{}</b>)", ctx.icon("VOLUME_UP"), dsp.volume, dsp.profile_name()),
+                    &format!("{} Volume set to <code>{:.1}x</code> (<b>{}</b>)", ctx.icon("VOLUME_UP"), dsp.volume, dsp.profile_name()),
                     ctx,
                 )
                 .await;
@@ -310,7 +605,7 @@ async fn dispatch_command(
                 .send_text(
                     chat_id,
                     Some(msg_id),
-                    &format!("{} Bass EQ set to <code>+{} dB</code> (Profile: <b>{}</b>)", ctx.icon("FIRE"), dsp.bass, dsp.profile_name()),
+                    &format!("{} Bass EQ set to <code>+{} dB</code> (<b>{}</b>)", ctx.icon("FIRE"), dsp.bass, dsp.profile_name()),
                     ctx,
                 )
                 .await;
@@ -380,7 +675,7 @@ async fn dispatch_command(
                         chat_id,
                         Some(msg_id),
                         &format!(
-                            "{} <b>Emoji Mode:</b> <code>{}</code>\nYour account Premium: <code>{user_premium}</code>\n\nUsage: <code>/emoji auto|premium|standard</code>",
+                            "{} <b>Display Mode:</b> <code>{}</code>\nUsage: <code>/emoji auto|premium|standard</code>",
                             ctx.icon("DIAMOND"),
                             s.emoji_mode.label()
                         ),
@@ -396,12 +691,7 @@ async fn dispatch_command(
                 .send_text(
                     chat_id,
                     Some(msg_id),
-                    &format!(
-                        "{} Emoji mode set to <b>{}</b> (showing <b>{}</b> for you)",
-                        new_ctx.icon("CHECK"),
-                        new_mode.label(),
-                        if new_ctx.premium { "Premium" } else { "Standard" }
-                    ),
+                    &format!("{} Display mode set to <b>{}</b>.", new_ctx.icon("CHECK"), new_mode.label()),
                     new_ctx,
                 )
                 .await;
@@ -522,10 +812,8 @@ async fn dispatch_command(
                     .await;
                 return;
             }
-            let lines = state.pool.status_lines().await;
-            let _ = bot_api
-                .send_card(chat_id, Some(msg_id), &build_userbots_card(ctx, &lines))
-                .await;
+            let card = build_userbots_card(ctx, &state.pool.list_summary());
+            let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
         }
         "addub" => {
             if !state.is_owner(sender_id).await {
@@ -535,59 +823,21 @@ async fn dispatch_command(
                 return;
             }
             if !is_private {
-                // Never expose session strings in group chats — remove message immediately.
                 bot_api.delete_message(chat_id, msg_id).await;
                 bot_api
-                    .send_text(chat_id, None, &format!("{} Please use <code>/addub</code> only in private DM for security.", ctx.icon("SHIELD")), ctx)
+                    .send_text(chat_id, None, &format!("{} Use <code>/addub</code> only in private DM for security.", ctx.icon("SHIELD")), ctx)
                     .await;
                 return;
             }
             let sess = args.trim();
             if sess.is_empty() {
                 bot_api
-                    .send_text(chat_id, Some(msg_id), &format!("{} Usage: <code>/addub &lt;pyrogram_v2_session&gt;</code>", ctx.icon("INFO")), ctx)
+                    .send_text(chat_id, Some(msg_id), &format!("{} Usage: <code>/addub &lt;pyrogram_v2_session&gt;</code> or use <code>/connect</code>.", ctx.icon("INFO")), ctx)
                     .await;
                 return;
             }
-            match state
-                .pool
-                .add_session(sess, state.cfg.api_id, &state.cfg.api_hash)
-                .await
-            {
-                Ok((idx, uid, dc, rtt)) => {
-                    let _ = state
-                        .db
-                        .save_userbot(&UserbotRecord {
-                            session_string: sess.to_string(),
-                            phone: String::new(),
-                            added_by: sender_id,
-                            added_at: unix_now(),
-                            active: true,
-                        })
-                        .await;
-                    bot_api
-                        .send_text(
-                            chat_id,
-                            Some(msg_id),
-                            &format!(
-                                "{} Assistant <b>#{idx}</b> connected (DC{dc}, id <code>{uid}</code>, <code>{rtt} ms</code>) &amp; saved.",
-                                ctx.icon("CHECK")
-                            ),
-                            ctx,
-                        )
-                        .await;
-                }
-                Err(e) => {
-                    bot_api
-                        .send_text(
-                            chat_id,
-                            Some(msg_id),
-                            &format!("{} Failed to add assistant: <code>{}</code>", ctx.icon("CLOSE"), escape_html(&e.to_string())),
-                            ctx,
-                        )
-                        .await;
-                }
-            }
+            bot_api.delete_message(chat_id, msg_id).await;
+            finalize_assistant_session(bot_api, state, chat_id, sender_id, sess, ctx).await;
         }
         "delub" => {
             if !state.is_owner(sender_id).await {
@@ -602,11 +852,12 @@ async fn dispatch_command(
                     .await;
                 return;
             };
-            match state.pool.remove_index(idx) {
+            state.voice.purge_assistant(idx).await;
+            match state.pool.logout_index(idx).await {
                 Some(sess) => {
                     let _ = state.db.delete_userbot_by_session(&sess).await;
                     bot_api
-                        .send_text(chat_id, Some(msg_id), &format!("{} Assistant <b>#{idx}</b> disconnected &amp; removed.", ctx.icon("TRASH")), ctx)
+                        .send_text(chat_id, Some(msg_id), &format!("{} Assistant <b>#{idx}</b> logged out &amp; removed.", ctx.icon("TRASH")), ctx)
                         .await;
                 }
                 None => {
@@ -701,18 +952,90 @@ pub async fn handle_callback(
         bot_api.delete_message(chat_id, message_id).await;
         return;
     }
-
     if data == "panel:help" {
         bot_api.answer_callback(query_id, None, false).await;
         let _ = bot_api.edit_card(chat_id, message_id, &build_help_card(ctx)).await;
         return;
     }
-
     if data == "panel:ping" {
         bot_api.answer_callback(query_id, None, false).await;
         let card = build_live_ping(&bot_client, &state, ctx).await;
         let _ = bot_api.edit_card(chat_id, message_id, &card).await;
         return;
+    }
+
+    // Owner-only Connect & Logout flows.
+    if data == "panel:connect"
+        || data.starts_with("connect:")
+        || data.starts_with("ub:logout:")
+    {
+        if !state.is_owner(user_id).await {
+            bot_api.answer_callback(query_id, Some("Owner only."), true).await;
+            return;
+        }
+        if data == "panel:connect" {
+            bot_api.answer_callback(query_id, None, false).await;
+            let _ = bot_api.edit_card(chat_id, message_id, &build_connect_card(ctx)).await;
+            return;
+        }
+        if data == "connect:cancel" {
+            clear_connect_flow(&state, user_id).await;
+            bot_api.answer_callback(query_id, Some("Cancelled"), false).await;
+            let _ = bot_api.edit_card(chat_id, message_id, &build_connect_card(ctx)).await;
+            return;
+        }
+        if chat_id != user_id {
+            bot_api
+                .answer_callback(query_id, Some("Open bot DM to connect safely."), true)
+                .await;
+            return;
+        }
+        if data == "connect:manual" {
+            CONNECT_FLOWS.insert(user_id, (ConnectStep::AwaitManualSession, Instant::now()));
+            bot_api.answer_callback(query_id, None, false).await;
+            let c = cancel_card(
+                ctx,
+                format!(
+                    "{} <b>Add Manually</b>\n<blockquote>{} Send your Pyrogram v2 string session in this chat.\nYour message will be auto-deleted right after processing.</blockquote>",
+                    ctx.icon("BOX"),
+                    ctx.icon("KEY")
+                ),
+            );
+            let _ = bot_api.edit_card(chat_id, message_id, &c).await;
+            return;
+        }
+        if data == "connect:phone" {
+            CONNECT_FLOWS.insert(user_id, (ConnectStep::AwaitPhone, Instant::now()));
+            bot_api.answer_callback(query_id, None, false).await;
+            let c = cancel_card(
+                ctx,
+                format!(
+                    "{} <b>Add by Number</b>\n<blockquote>{} Send your phone number with country code (e.g. <code>+919876543210</code>).\nPowered by <code>tgtools.dpdns.org</code>.</blockquote>",
+                    ctx.icon("SEND"),
+                    ctx.icon("USER")
+                ),
+            );
+            let _ = bot_api.edit_card(chat_id, message_id, &c).await;
+            return;
+        }
+        if let Some(idx_str) = data.strip_prefix("ub:logout:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                state.voice.purge_assistant(idx).await;
+                if let Some(sess) = state.pool.logout_index(idx).await {
+                    let _ = state.db.delete_userbot_by_session(&sess).await;
+                    bot_api
+                        .answer_callback(query_id, Some(&format!("Assistant #{idx} logged out")), false)
+                        .await;
+                } else {
+                    bot_api
+                        .answer_callback(query_id, Some("Assistant not found"), true)
+                        .await;
+                }
+                let card = build_userbots_card(ctx, &state.pool.list_summary());
+                let _ = bot_api.edit_card(chat_id, message_id, &card).await;
+            }
+            return;
+        }
     }
 
     if !state.is_authorized(user_id).await {
@@ -739,9 +1062,9 @@ pub async fn handle_callback(
             let _ = bot_api.edit_card(chat_id, message_id, &build_audio_card(ctx, &s.call)).await;
         }
         "panel:userbots" => {
-            let lines = state.pool.status_lines().await;
+            let card = build_userbots_card(ctx, &state.pool.list_summary());
             bot_api.answer_callback(query_id, None, false).await;
-            let _ = bot_api.edit_card(chat_id, message_id, &build_userbots_card(ctx, &lines)).await;
+            let _ = bot_api.edit_card(chat_id, message_id, &card).await;
         }
         "set:mode:dm" => {
             let _ = state.db.set_mode(StreamMode::Dm).await;
@@ -760,7 +1083,7 @@ pub async fn handle_callback(
             let _ = state.db.set_emoji_mode(next).await;
             let updated_ctx = EmojiCtx::new(next.should_use_premium(user_premium));
             bot_api
-                .answer_callback(query_id, Some(&format!("Emoji: {}", next.label())), false)
+                .answer_callback(query_id, Some(&format!("Display: {}", next.label())), false)
                 .await;
             let card = build_live_config(&state, updated_ctx).await;
             let _ = bot_api.edit_card(chat_id, message_id, &card).await;
@@ -877,7 +1200,7 @@ async fn require_auth(
     false
 }
 
-async fn build_live_config(state: &AppState, ctx: EmojiCtx) -> crate::ui::rich::RichCard {
+async fn build_live_config(state: &AppState, ctx: EmojiCtx) -> RichCard {
     let s = state.db.settings().await;
     let dsp = state.db.dsp().await;
     let targets = state.db.target_count().await;
@@ -896,7 +1219,7 @@ async fn build_live_ping(
     bot_client: &ferogram::Client,
     state: &AppState,
     ctx: EmojiCtx,
-) -> crate::ui::rich::RichCard {
+) -> RichCard {
     let t0 = Instant::now();
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
@@ -964,8 +1287,8 @@ mod tests {
             parse_command("/emoji@MyBot auto"),
             Some(("emoji".into(), "auto"))
         );
-        assert_eq!(parse_command("/config"), Some(("config".into(), "")));
-        assert_eq!(parse_command("/preset bass"), Some(("preset".into(), "bass")));
+        assert_eq!(parse_command("/connect"), Some(("connect".into(), "")));
+        assert_eq!(parse_command("/cancel"), Some(("cancel".into(), "")));
         assert_eq!(parse_command("hello world"), None);
     }
 }
