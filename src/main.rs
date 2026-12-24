@@ -153,12 +153,30 @@ async fn main() -> Result<()> {
     let bot_api = BotApi::new(&cfg.bot_token);
     let mut stream = bot_client.stream_updates();
 
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
+    let shutdown_sig = async {
+        #[cfg(unix)]
+        {
+            if let Ok(mut sigterm) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
+    tokio::pin!(shutdown_sig);
 
     loop {
         tokio::select! {
-            _ = &mut ctrl_c => {
+            _ = &mut shutdown_sig => {
                 info!("Shutdown signal received — saving bot session and stopping cleanly");
                 let _ = bot_client.save_session().await;
                 if let Ok(Some(sess)) = backend.load() {

@@ -175,17 +175,25 @@ impl VoiceEngine {
                     Ok(()) => {
                         self.joined.insert((chat_id, idx), ());
                         started += 1;
-                        self.active.insert(
-                            (chat_id, idx),
-                            ActiveStream {
-                                chat_id,
-                                assistant_index: idx,
-                                source_path: file_path.to_path_buf(),
-                                filtered_path: filtered_path.clone(),
-                                is_video,
-                                loop_enabled,
-                            },
-                        );
+                        let old_filtered = self
+                            .active
+                            .insert(
+                                (chat_id, idx),
+                                ActiveStream {
+                                    chat_id,
+                                    assistant_index: idx,
+                                    source_path: file_path.to_path_buf(),
+                                    filtered_path: filtered_path.clone(),
+                                    is_video,
+                                    loop_enabled,
+                                },
+                            )
+                            .and_then(|old| old.filtered_path);
+                        if let Some(old_fp) = old_filtered {
+                            if Some(&old_fp) != filtered_path.as_ref() {
+                                let _ = tokio::fs::remove_file(old_fp).await;
+                            }
+                        }
                         info!(
                             "VoiceEngine streaming {path_str} in {chat_id} via #{idx} (loop={loop_enabled})"
                         );
@@ -289,6 +297,32 @@ impl VoiceEngine {
         for mut e in self.active.iter_mut() {
             e.loop_enabled = enabled;
         }
+    }
+
+    /// Re-render and hot-swap active streams in-place when DSP/pitch settings change.
+    pub async fn reapply_dsp(&self, dsp: &DspSettings) -> usize {
+        use std::collections::HashMap;
+        let mut chats: HashMap<i64, (PathBuf, bool, bool)> = HashMap::new();
+        for e in self.active.iter() {
+            let st = e.value();
+            chats.entry(st.chat_id).or_insert_with(|| {
+                (st.source_path.clone(), st.is_video, st.loop_enabled)
+            });
+        }
+        let mut updated = 0usize;
+        for (chat_id, (source_path, is_video, loop_enabled)) in chats {
+            if !source_path.exists() {
+                continue;
+            }
+            match self
+                .play_file(chat_id, &source_path, dsp, is_video, loop_enabled)
+                .await
+            {
+                Ok(n) => updated += n,
+                Err(e) => warn!("Live DSP reapply failed in {chat_id}: {e}"),
+            }
+        }
+        updated
     }
 
     /// Stop and forget all streams/joins belonging to a disconnected/logged-out assistant.

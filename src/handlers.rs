@@ -87,6 +87,19 @@ async fn emoji_ctx_for(state: &AppState, user_is_premium: bool) -> EmojiCtx {
     EmojiCtx::new(settings.emoji_mode.should_use_premium(user_is_premium))
 }
 
+fn spawn_dsp_reapply(state: &AppState, dsp: DspSettings) {
+    if state.voice.active_count() == 0 {
+        return;
+    }
+    let voice = state.voice.clone();
+    tokio::spawn(async move {
+        let updated = voice.reapply_dsp(&dsp).await;
+        if updated > 0 {
+            info!("Hot-swapped DSP ({}) on {updated} active stream(s)", dsp.profile_name());
+        }
+    });
+}
+
 fn cancel_card(ctx: EmojiCtx, html: String) -> RichCard {
     RichCard {
         html,
@@ -696,6 +709,7 @@ async fn dispatch_command(
                 return;
             };
             let dsp = state.db.update_dsp(|d| d.volume = v).await.unwrap_or_default();
+            spawn_dsp_reapply(state, dsp.clone());
             bot_api
                 .send_text(
                     chat_id,
@@ -716,6 +730,7 @@ async fn dispatch_command(
                 return;
             };
             let dsp = state.db.update_dsp(|d| d.bass = b).await.unwrap_or_default();
+            spawn_dsp_reapply(state, dsp.clone());
             bot_api
                 .send_text(
                     chat_id,
@@ -731,6 +746,7 @@ async fn dispatch_command(
             }
             let p = PitchMode::parse(args);
             let dsp = state.db.update_dsp(|d| d.pitch = p).await.unwrap_or_default();
+            spawn_dsp_reapply(state, dsp.clone());
             bot_api
                 .send_text(
                     chat_id,
@@ -756,6 +772,7 @@ async fn dispatch_command(
                 return;
             };
             let dsp = state.db.update_dsp(|d| *d = preset).await.unwrap_or_default();
+            spawn_dsp_reapply(state, dsp.clone());
             let _ = bot_api.send_card(chat_id, Some(msg_id), &build_dsp_card(ctx, &dsp)).await;
         }
         "loop" => {
@@ -1464,6 +1481,7 @@ pub async fn handle_callback(
             let name = s.trim_start_matches("dsp:preset:");
             if let Some(p) = DspSettings::from_preset(name) {
                 let dsp = state.db.update_dsp(|d| *d = p).await.unwrap_or_default();
+                spawn_dsp_reapply(&state, dsp.clone());
                 bot_api
                     .answer_callback(query_id, Some(&format!("Preset: {}", dsp.profile_name())), false)
                     .await;
@@ -1473,37 +1491,44 @@ pub async fn handle_callback(
         "dsp:vol:1" | "dsp:vol:3" | "dsp:vol:10" => {
             let v: f32 = data.rsplit(':').next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
             let dsp = state.db.update_dsp(|d| d.volume = v).await.unwrap_or_default();
+            spawn_dsp_reapply(&state, dsp.clone());
             bot_api.answer_callback(query_id, Some(&format!("Volume: {v:.1}x")), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
         }
         "dsp:bass:0" | "dsp:bass:15" | "dsp:bass:30" => {
             let b: i32 = data.rsplit(':').next().and_then(|s| s.parse().ok()).unwrap_or(0);
             let dsp = state.db.update_dsp(|d| d.bass = b).await.unwrap_or_default();
+            spawn_dsp_reapply(&state, dsp.clone());
             bot_api.answer_callback(query_id, Some(&format!("Bass: +{b} dB")), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
         }
         "dsp:toggle:comp" => {
             let dsp = state.db.update_dsp(|d| d.compressor = !d.compressor).await.unwrap_or_default();
+            spawn_dsp_reapply(&state, dsp.clone());
             bot_api.answer_callback(query_id, Some("Compressor toggled"), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
         }
         "dsp:toggle:lim" => {
             let dsp = state.db.update_dsp(|d| d.limiter = !d.limiter).await.unwrap_or_default();
+            spawn_dsp_reapply(&state, dsp.clone());
             bot_api.answer_callback(query_id, Some("Limiter toggled"), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
         }
         "dsp:toggle:echo" => {
             let dsp = state.db.update_dsp(|d| d.echo = !d.echo).await.unwrap_or_default();
+            spawn_dsp_reapply(&state, dsp.clone());
             bot_api.answer_callback(query_id, Some("Echo toggled"), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
         }
         "dsp:pitch:cycle" => {
             let dsp = state.db.update_dsp(|d| d.pitch = d.pitch.next()).await.unwrap_or_default();
+            spawn_dsp_reapply(&state, dsp.clone());
             bot_api.answer_callback(query_id, Some(dsp.pitch.label()), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
         }
         "dsp:reset" => {
             let dsp = state.db.reset_dsp().await.unwrap_or_default();
+            spawn_dsp_reapply(&state, dsp.clone());
             bot_api.answer_callback(query_id, Some("DSP reset to clean"), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
         }

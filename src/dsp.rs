@@ -7,8 +7,11 @@
 use crate::config::{DspSettings, PitchMode};
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::process::Command;
 use tracing::{info, warn};
+
+static FILTERED_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Build an FFmpeg `-af` filter chain matching `DspSettings`.
 pub fn build_ffmpeg_filter_str(cfg: &DspSettings) -> String {
@@ -28,8 +31,12 @@ pub fn build_ffmpeg_filter_str(cfg: &DspSettings) -> String {
     }
     match cfg.pitch {
         PitchMode::Normal => {}
-        PitchMode::Demon => filters.push("asetrate=48000*0.7,aresample=48000".to_string()),
-        PitchMode::Chipmunk => filters.push("asetrate=48000*1.6,aresample=48000".to_string()),
+        PitchMode::Demon => filters.push(
+            "aresample=48000,asetrate=33600,aresample=48000,atempo=1.4286".to_string(),
+        ),
+        PitchMode::Chipmunk => filters.push(
+            "aresample=48000,asetrate=76800,aresample=48000,atempo=0.625".to_string(),
+        ),
     }
     if cfg.echo {
         filters.push("aecho=0.8:0.9:350:0.35".to_string());
@@ -49,7 +56,8 @@ pub async fn apply_ffmpeg_filters(input_path: &Path, cfg: &DspSettings) -> PathB
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("audio");
-    let out_path = input_path.with_file_name(format!("{stem}_filtered.ogg"));
+    let seq = FILTERED_SEQ.fetch_add(1, Ordering::Relaxed);
+    let out_path = input_path.with_file_name(format!("{stem}_filtered_{seq}.ogg"));
 
     let status = Command::new("ffmpeg")
         .arg("-y")
@@ -294,8 +302,17 @@ mod tests {
         assert!(s.contains("acompressor="));
         assert!(s.contains("alimiter="));
         assert!(s.contains("bass=g=15"));
-        assert!(s.contains("asetrate=48000*0.7"));
+        assert!(s.contains("aresample=48000,asetrate=33600,aresample=48000,atempo=1.4286"));
         assert!(s.contains("aecho="));
+
+        let chip = DspSettings {
+            pitch: PitchMode::Chipmunk,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_ffmpeg_filter_str(&chip),
+            "aresample=48000,asetrate=76800,aresample=48000,atempo=0.625"
+        );
     }
 
     #[test]

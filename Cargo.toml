@@ -1,6 +1,6 @@
 [package]
 name = "vcfighter-rust"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 description = "High-performance Telegram multi-client Voice Chat & real-time Audio DSP engine in Rust"
 license = "MIT"
