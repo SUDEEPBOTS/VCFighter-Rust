@@ -323,16 +323,19 @@ pub fn build_config_card(
             RichButton::cb(ctx, Some("USERS"), "Assistants", "panel:userbots"),
         ],
         vec![
+            RichButton::cb(ctx, Some("PING"), "Telemetry", "panel:ping"),
+            RichButton::cb_styled(ctx, Some("SHIELD"), "Sudo Access", "panel:sudo_perms", Some(BtnStyle::Primary)),
+        ],
+        vec![
             RichButton::cb(
                 ctx,
                 Some("DIAMOND"),
                 format!("Display: {}", emoji_mode.label()),
                 "set:emoji:cycle",
             ),
-            RichButton::cb_styled(ctx, Some("SHIELD"), "Sudo Access", "panel:sudo_perms", Some(BtnStyle::Primary)),
         ],
         vec![
-            RichButton::cb(ctx, Some("PING"), "Telemetry", "panel:ping"),
+            RichButton::cb_styled(ctx, Some("BACK"), "Back", "panel:start", None),
             RichButton::cb_styled(ctx, Some("CLOSE"), "Close", "panel:close", Some(BtnStyle::Danger)),
         ],
     ];

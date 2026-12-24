@@ -1182,6 +1182,24 @@ pub async fn handle_callback(
         bot_api.delete_message(chat_id, message_id).await;
         return;
     }
+    if data == "panel:start" {
+        let s = state.db.settings().await;
+        let (_, user_name) = resolve_user_meta(&bot_client, user_id).await;
+        let card = build_start_card(
+            ctx,
+            &state.cfg.bot_name,
+            &state.cfg.bot_version,
+            &user_name,
+            s.mode,
+            s.emoji_mode,
+            state.pool.online_count(),
+            &state.cfg.support_url,
+            &state.cfg.source_url,
+        );
+        bot_api.answer_callback(query_id, None, false).await;
+        let _ = bot_api.edit_card(chat_id, message_id, &card).await;
+        return;
+    }
     if data == "panel:help" {
         bot_api.answer_callback(query_id, None, false).await;
         let _ = bot_api.edit_card(chat_id, message_id, &build_help_card(ctx)).await;
