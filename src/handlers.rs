@@ -9,8 +9,8 @@ use crate::state::AppState;
 use crate::ui::emoji::{escape_html, EmojiCtx};
 use crate::ui::rich::{
     build_audio_card, build_config_card, build_connect_card, build_dsp_card, build_help_card,
-    build_ping_card, build_start_card, build_sudo_perms_card, build_userbots_card, BtnStyle,
-    RichButton, RichCard,
+    build_ping_card, build_start_card, build_sudo_perms_card, build_targets_card,
+    build_userbots_card, BtnStyle, RichButton, RichCard,
 };
 use dashmap::DashMap;
 use ferogram_tl_types as tl;
@@ -33,6 +33,7 @@ enum ConnectStep {
     AwaitPhone,
     AwaitOtp,
     Await2fa,
+    AwaitTargetId,
 }
 
 /// Active interactive Connect wizard state per owner DM `user_id`.
@@ -217,8 +218,8 @@ pub async fn handle_new_message(
         }
     }
 
-    // Interactive DM Connect wizard steps (Owner or Sudo with Perm::Connect).
-    if is_private && state.has_perm(sender_id, Perm::Connect).await {
+    // Interactive DM Connect / Target wizard steps.
+    if is_private {
         if let Some(text) = raw_msg.text() {
             let maybe_step = CONNECT_FLOWS.get(&sender_id).and_then(|e| {
                 let (step, at) = e.value();
@@ -229,9 +230,17 @@ pub async fn handle_new_message(
                 }
             });
             if let Some(step) = maybe_step {
-                handle_connect_input(&bot_api, &state, chat_id, sender_id, msg_id, text, step, ctx)
-                    .await;
-                return;
+                let needed = if matches!(step, ConnectStep::AwaitTargetId) {
+                    Perm::Targets
+                } else {
+                    Perm::Connect
+                };
+                if state.has_perm(sender_id, needed).await {
+                    handle_connect_input(&bot_api, &state, chat_id, sender_id, msg_id, text, step, ctx)
+                        .await;
+                    return;
+                }
+                clear_connect_flow(sender_id).await;
             }
             CONNECT_FLOWS.remove(&sender_id);
         }
@@ -274,6 +283,23 @@ async fn handle_connect_input(
             clear_connect_flow(sender_id).await;
             bot_api.delete_message(chat_id, msg_id).await;
             finalize_assistant_session(bot_api, state, chat_id, sender_id, text, ctx).await;
+        }
+        ConnectStep::AwaitTargetId => {
+            let Ok(target_id) = text.parse::<i64>() else {
+                let c = cancel_card(
+                    ctx,
+                    format!(
+                        "{} Please enter a valid chat ID (e.g. <code>-1001234567890</code>).",
+                        ctx.icon("WARN")
+                    ),
+                );
+                let _ = bot_api.send_card(chat_id, None, &c).await;
+                return;
+            };
+            clear_connect_flow(sender_id).await;
+            let _ = state.db.upsert_target(target_id, "").await;
+            let card = build_targets_card(ctx, &state.db.list_targets().await);
+            let _ = bot_api.send_card(chat_id, None, &card).await;
         }
         ConnectStep::AwaitPhone => {
             let phone = text.replace([' ', '-'], "");
@@ -885,24 +911,8 @@ async fn dispatch_command(
             if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Targets, ctx).await {
                 return;
             }
-            let list = state.db.list_targets().await;
-            let body = if list.is_empty() {
-                "<i>No saved targets yet.\nUse <code>/settarget &lt;chat_id&gt;</code> or <code>/join &lt;chat_id&gt;</code>.</i>".to_string()
-            } else {
-                list.iter()
-                    .enumerate()
-                    .map(|(i, id)| format!("{}. <code>{id}</code>", i + 1))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            bot_api
-                .send_text(
-                    chat_id,
-                    Some(msg_id),
-                    &format!("{} <b>Saved Targets</b> ({})\n<blockquote>{body}</blockquote>\n<i>Tip: Use <code>/settarget -100...</code> to change the active target VC.</i>", ctx.icon("BROADCAST"), list.len()),
-                    ctx,
-                )
-                .await;
+            let card = build_targets_card(ctx, &state.db.list_targets().await);
+            let _ = bot_api.send_card(chat_id, Some(msg_id), &card).await;
         }
         "settarget" | "target" => {
             if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Targets, ctx).await {
@@ -1210,6 +1220,87 @@ pub async fn handle_callback(
         let card = build_live_ping(&bot_client, &state, ctx).await;
         let _ = bot_api.edit_card(chat_id, message_id, &card).await;
         return;
+    }
+
+    // Target Chats panel & quick actions.
+    if data == "panel:targets" || data.starts_with("tgt:") {
+        let needed = if data.starts_with("tgt:join:") || data.starts_with("tgt:leave:") {
+            Perm::Voice
+        } else {
+            Perm::Targets
+        };
+        if !state.has_perm(user_id, needed).await {
+            bot_api.answer_callback(query_id, Some("Permission disabled for sudo users."), true).await;
+            return;
+        }
+        if data == "panel:targets" {
+            let card = build_targets_card(ctx, &state.db.list_targets().await);
+            bot_api.answer_callback(query_id, None, false).await;
+            let _ = bot_api.edit_card(chat_id, message_id, &card).await;
+            return;
+        }
+        if data == "tgt:add" {
+            if chat_id != user_id {
+                bot_api.answer_callback(query_id, Some("Open bot DM to add target."), true).await;
+                return;
+            }
+            CONNECT_FLOWS.insert(user_id, (ConnectStep::AwaitTargetId, Instant::now()));
+            bot_api.answer_callback(query_id, None, false).await;
+            let c = cancel_card(
+                ctx,
+                format!(
+                    "{} <b>Add Target Voice Chat</b>\n<blockquote>{} Send the group chat ID (e.g. <code>-1001234567890</code>).\n<i>Tip: You can also run <code>/id</code> or <code>/settarget</code> inside the group!</i></blockquote>",
+                    ctx.icon("PLUS"),
+                    ctx.icon("BROADCAST")
+                ),
+            );
+            let _ = bot_api.edit_card(chat_id, message_id, &c).await;
+            return;
+        }
+        if let Some(cid_str) = data.strip_prefix("tgt:use:") {
+            if let Ok(cid) = cid_str.parse::<i64>() {
+                let _ = state.db.upsert_target(cid, "").await;
+                bot_api.answer_callback(query_id, Some(&format!("Active: {cid}")), false).await;
+                let card = build_targets_card(ctx, &state.db.list_targets().await);
+                let _ = bot_api.edit_card(chat_id, message_id, &card).await;
+            }
+            return;
+        }
+        if let Some(cid_str) = data.strip_prefix("tgt:del:") {
+            if let Ok(cid) = cid_str.parse::<i64>() {
+                let _ = state.db.delete_target(cid).await;
+                bot_api.answer_callback(query_id, Some("Target removed"), false).await;
+                let card = build_targets_card(ctx, &state.db.list_targets().await);
+                let _ = bot_api.edit_card(chat_id, message_id, &card).await;
+            }
+            return;
+        }
+        if let Some(cid_str) = data.strip_prefix("tgt:join:") {
+            if let Ok(cid) = cid_str.parse::<i64>() {
+                match state.voice.join_chat(cid).await {
+                    Ok(n) => {
+                        bot_api.answer_callback(query_id, Some(&format!("Joined ({n})")), false).await;
+                    }
+                    Err(e) => {
+                        bot_api.answer_callback(query_id, Some("Join failed — check group"), true).await;
+                        let guide = format_stream_error_guide(ctx, cid, &e.to_string());
+                        bot_api.send_text(chat_id, None, &guide, ctx).await;
+                    }
+                }
+                let card = build_targets_card(ctx, &state.db.list_targets().await);
+                let _ = bot_api.edit_card(chat_id, message_id, &card).await;
+            }
+            return;
+        }
+        if let Some(cid_str) = data.strip_prefix("tgt:leave:") {
+            if let Ok(cid) = cid_str.parse::<i64>() {
+                let n = state.voice.leave_chat(cid).await;
+                bot_api.answer_callback(query_id, Some(&format!("Left ({n})")), false).await;
+                let card = build_targets_card(ctx, &state.db.list_targets().await);
+                let _ = bot_api.edit_card(chat_id, message_id, &card).await;
+            }
+            return;
+        }
     }
 
     // Owner-only Sudo Permissions panel & toggles.

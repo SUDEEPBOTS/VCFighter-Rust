@@ -323,10 +323,11 @@ pub fn build_config_card(
             RichButton::cb(ctx, Some("USERS"), "Assistants", "panel:userbots"),
         ],
         vec![
-            RichButton::cb(ctx, Some("PING"), "Telemetry", "panel:ping"),
+            RichButton::cb(ctx, Some("BROADCAST"), "Targets", "panel:targets"),
             RichButton::cb_styled(ctx, Some("SHIELD"), "Sudo Access", "panel:sudo_perms", Some(BtnStyle::Primary)),
         ],
         vec![
+            RichButton::cb(ctx, Some("PING"), "Telemetry", "panel:ping"),
             RichButton::cb(
                 ctx,
                 Some("DIAMOND"),
@@ -609,6 +610,67 @@ pub fn build_userbots_card(
         "Back",
         "panel:home",
         None,
+    )]);
+
+    RichCard {
+        html,
+        buttons,
+        premium_used: ctx.premium,
+    }
+}
+
+/// Interactive Target Voice Chats panel (Add, Set Active, Join, Leave, Delete).
+pub fn build_targets_card(ctx: EmojiCtx, targets: &[i64]) -> RichCard {
+    let body = if targets.is_empty() {
+        format!(
+            "{} <i>No target voice chats saved yet. Tap <b>Add Target</b> below or run <code>/settarget -100...</code>.</i>",
+            ctx.icon("INFO")
+        )
+    } else {
+        targets
+            .iter()
+            .enumerate()
+            .map(|(i, cid)| {
+                if i == 0 {
+                    format!("{} <code>{cid}</code> <b>(Active)</b>", ctx.icon("CHECK"))
+                } else {
+                    format!("{} <code>{cid}</code>", ctx.icon("DOT_WHITE"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let html = format!(
+        "{bcast} <b>{hdr}</b>\n\n<blockquote>{body}</blockquote>",
+        bcast = ctx.icon("BROADCAST"),
+        hdr = small_caps("TARGET CHATS"),
+    );
+
+    let mut buttons: Keyboard = Vec::new();
+    for (i, cid) in targets.iter().take(6).enumerate() {
+        if i == 0 {
+            buttons.push(vec![
+                RichButton::cb_styled(ctx, Some("PLAY"), format!("Join {cid}"), format!("tgt:join:{cid}"), Some(BtnStyle::Success)),
+                RichButton::cb_styled(ctx, Some("STOP"), "Leave", format!("tgt:leave:{cid}"), Some(BtnStyle::Danger)),
+                RichButton::cb(ctx, Some("TRASH"), "Remove", format!("tgt:del:{cid}")),
+            ]);
+        } else {
+            buttons.push(vec![
+                RichButton::cb_styled(ctx, Some("CHECK"), format!("Use {cid}"), format!("tgt:use:{cid}"), Some(BtnStyle::Primary)),
+                RichButton::cb(ctx, Some("TRASH"), "Remove", format!("tgt:del:{cid}")),
+            ]);
+        }
+    }
+    buttons.push(vec![
+        RichButton::cb_styled(ctx, Some("PLUS"), "Add Target", "tgt:add", Some(BtnStyle::Success)),
+        RichButton::cb(ctx, Some("REFRESH"), "Refresh", "panel:targets"),
+    ]);
+    buttons.push(vec![RichButton::cb_styled(
+        ctx,
+        Some("BACK"),
+        "Back",
+        "panel:home",
+        Some(BtnStyle::Primary),
     )]);
 
     RichCard {

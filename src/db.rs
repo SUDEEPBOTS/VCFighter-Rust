@@ -462,6 +462,15 @@ impl Db {
         out
     }
 
+    pub async fn delete_target(&self, chat_id: i64) -> Result<bool> {
+        let res = self
+            .inner
+            .collection::<Document>("targets")
+            .delete_one(doc! { "chat_id": chat_id })
+            .await?;
+        Ok(res.deleted_count > 0)
+    }
+
     pub async fn target_count(&self) -> usize {
         self.inner
             .collection::<Document>("targets")
