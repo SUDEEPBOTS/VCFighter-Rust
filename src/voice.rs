@@ -280,6 +280,7 @@ impl VoiceEngine {
                     };
                     match client
                         .invoke(&tl::functions::channels::JoinChannel {
+                            for_news: false,
                             channel: tl::enums::InputChannel::InputChannel(
                                 tl::types::InputChannel {
                                     channel_id,
