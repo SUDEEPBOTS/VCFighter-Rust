@@ -68,7 +68,7 @@ pub async fn start_phone_login(api_id: i32, api_hash: &str, phone: &str) -> Resu
     .map_err(|_| anyhow!("MTProto connect timeout"))?
     .map_err(|e| anyhow!("MTProto connect failed: {e}"))?;
 
-    let login_token = tokio::time::timeout(
+    let outcome = tokio::time::timeout(
         Duration::from_secs(20),
         client.request_login_code(&clean_phone),
     )
@@ -81,6 +81,14 @@ pub async fn start_phone_login(api_id: i32, api_hash: &str, phone: &str) -> Resu
         shutdown.cancel();
         anyhow!("{e}")
     })?;
+
+    let login_token = match outcome {
+        ferogram::SendCodeOutcome::CodeRequired(tok) => tok,
+        ferogram::SendCodeOutcome::AlreadyAuthorized(name) => {
+            shutdown.cancel();
+            return Err(anyhow!("Already authorized as {name}"));
+        }
+    };
 
     info!("Native MTProto OTP dispatched for masked phone (len={})", clean_phone.len());
     Ok(LoginState::AwaitOtp {
@@ -150,7 +158,7 @@ pub async fn submit_otp(state: LoginState, raw_code: &str) -> Result<(Option<Log
                         client,
                         shutdown,
                         backend,
-                        pw_token,
+                        pw_token: *pw_token,
                         api_id,
                     },
                 },

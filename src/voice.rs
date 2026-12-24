@@ -16,7 +16,10 @@ use dashmap::DashMap;
 use ferogram_tl_types as tl;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "voice-native")]
 use tracing::{info, warn};
+#[cfg(not(feature = "voice-native"))]
+use tracing::warn;
 
 const TELEGRAM_CHANNEL_PREFIX: i64 = 1_000_000_000_000;
 
