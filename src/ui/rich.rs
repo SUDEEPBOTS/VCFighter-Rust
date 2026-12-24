@@ -2,7 +2,7 @@
 //! with adaptive Premium custom emoji support (`is_premium` -> custom emoji, normal -> Unicode).
 
 use crate::config::{CallSettings, DspSettings, EmojiMode, StreamMode};
-use crate::ui::emoji::{escape_html, pack_counts, small_caps, EmojiCtx};
+use crate::ui::emoji::{escape_html, small_caps, EmojiCtx};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -128,8 +128,8 @@ pub fn build_start_card(
 ) -> RichCard {
     let html = format!(
         "{bolt} <b>{title}</b> <code>v{ver}</code>\n\
-         <blockquote>{hi} <b>{user}</b>\n\
-         Native Rust voice chat &amp; real-time audio control suite.</blockquote>\n\n\
+         <blockquote>{hi} <b>Welcome, {user}!</b>\n\
+         Manage multi-client voice chats, connect assistants, and tune live audio DSP from one place.</blockquote>\n\n\
          <blockquote expandable>{cpu} <b>{sys_hdr}</b>\n\
          {mic} <b>Mode:</b> <code>{mode}</code>\n\
          {users} <b>Assistants:</b> <code>{assistants} online</code>\n\
@@ -281,17 +281,13 @@ pub fn build_config_card(
     assistants_online: usize,
     targets_count: usize,
 ) -> RichCard {
-    let (m_cnt, s_cnt, h_cnt) = pack_counts();
     let html = format!(
         "{gear} <b>{hdr}</b>\n\n\
          <blockquote>{mic} <b>Mode:</b> <code>{mode}</code> · <b>Loop:</b> <code>{lp}</code>\n\
          {sliders} <b>DSP Profile:</b> <code>{profile}</code>\n\
          {vol} <b>Stream:</b> <code>{stype}</code> / <code>{qual}</code>\n\
-         {sparkles} <b>Emoji Mode:</b> <code>{emode}</code> ({active_ui})\n\
-         {users} <b>Assistants:</b> <code>{assistants_online}</code> online · <code>{targets_count}</code> targets</blockquote>\n\
-         <blockquote expandable>{star} <b>Emoji Packs Loaded:</b>\n\
-         Musiciconis: <code>{m_cnt}</code> · StatusPackNew: <code>{s_cnt}</code> · SoLo_HaMiD: <code>{h_cnt}</code>\n\
-         Sends custom emojis to everyone when bot owner has Premium (auto-fallback to Unicode if rejected).</blockquote>",
+         {sparkles} <b>Display:</b> <code>{emode}</code>\n\
+         {users} <b>Assistants:</b> <code>{assistants_online}</code> online · <code>{targets_count}</code> targets</blockquote>",
         gear = ctx.icon("SETTINGS"),
         hdr = small_caps("CONTROL CENTER"),
         mic = ctx.icon("MIC"),
@@ -304,9 +300,7 @@ pub fn build_config_card(
         qual = escape_html(&call.quality),
         sparkles = ctx.icon("SPARKLES"),
         emode = emoji_mode.label(),
-        active_ui = if ctx.premium { "Premium" } else { "Standard" },
         users = ctx.icon("USERS"),
-        star = ctx.icon("STAR"),
     );
 
     let dm_style = if mode == StreamMode::Dm { Some(BtnStyle::Success) } else { None };
@@ -524,7 +518,6 @@ pub fn build_ping_card(
     let hrs = uptime_sec / 3600;
     let mins = (uptime_sec % 3600) / 60;
     let secs = uptime_sec % 60;
-    let (m_cnt, s_cnt, h_cnt) = pack_counts();
     let html = format!(
         "{ping} <b>{hdr}</b>\n\n\
          <blockquote>{bolt} <b>Bot MTProto RTT:</b> <code>{bot_rtt_ms} ms</code>\n\
@@ -533,9 +526,7 @@ pub fn build_ping_card(
          {mic} <b>Active Streams:</b> <code>{active_calls}</code> · <b>Targets:</b> <code>{targets_count}</code>\n\
          {crown} <b>Sudo Users:</b> <code>{sudo_count}</code>\n\
          {cpu} <b>RAM Usage:</b> <code>{mem_used_mb} MB</code>\n\
-         {timer} <b>Uptime:</b> <code>{hrs}h {mins}m {secs}s</code>\n\
-         {sparkles} <b>Emoji Registry:</b> <code>{}</code> ({m_cnt}M/{s_cnt}S/{h_cnt}H)</blockquote>",
-        m_cnt + s_cnt + h_cnt,
+         {timer} <b>Uptime:</b> <code>{hrs}h {mins}m {secs}s</code></blockquote>",
         ping = ctx.icon("PING"),
         hdr = small_caps("LIVE TELEMETRY"),
         bolt = ctx.icon("BOLT"),
@@ -545,7 +536,6 @@ pub fn build_ping_card(
         crown = ctx.icon("CROWN"),
         cpu = ctx.icon("CPU"),
         timer = ctx.icon("TIMER"),
-        sparkles = ctx.icon("SPARKLES"),
     );
     let buttons = vec![vec![
         RichButton::cb_styled(ctx, Some("REFRESH"), "Refresh", "panel:ping", Some(BtnStyle::Success)),

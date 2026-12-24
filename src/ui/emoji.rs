@@ -180,7 +180,8 @@ pub fn small_caps(input: &str) -> String {
         .collect()
 }
 
-/// Count registered emojis per pack for telemetry cards.
+/// Count registered emojis per pack for tests/diagnostics.
+#[allow(dead_code)]
 pub fn pack_counts() -> (usize, usize, usize) {
     let mut music = 0;
     let mut status = 0;
