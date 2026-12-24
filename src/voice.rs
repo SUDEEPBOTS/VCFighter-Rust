@@ -458,9 +458,10 @@ mod native {
     }
 
     fn extract_join_params(updates: &tl::enums::Updates) -> Option<String> {
-        let list = match updates {
+        let list: &[tl::enums::Update] = match updates {
             tl::enums::Updates::Updates(u) => &u.updates,
-            tl::enums::Updates::UpdatesCombined(u) => &u.updates,
+            tl::enums::Updates::Combined(u) => &u.updates,
+            tl::enums::Updates::UpdateShort(u) => std::slice::from_ref(&u.update),
             _ => return None,
         };
         for upd in list {
