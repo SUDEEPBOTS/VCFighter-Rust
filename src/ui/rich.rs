@@ -291,7 +291,7 @@ pub fn build_config_card(
          {users} <b>Assistants:</b> <code>{assistants_online}</code> online · <code>{targets_count}</code> targets</blockquote>\n\
          <blockquote expandable>{star} <b>Emoji Packs Loaded:</b>\n\
          Musiciconis: <code>{m_cnt}</code> · StatusPackNew: <code>{s_cnt}</code> · SoLo_HaMiD: <code>{h_cnt}</code>\n\
-         Premium users automatically see custom emojis; normal users see clean Unicode.</blockquote>",
+         Sends custom emojis to everyone when bot owner has Premium (auto-fallback to Unicode if rejected).</blockquote>",
         gear = ctx.icon("SETTINGS"),
         hdr = small_caps("CONTROL CENTER"),
         mic = ctx.icon("MIC"),

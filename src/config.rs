@@ -281,7 +281,7 @@ impl AppConfig {
             .collect();
 
         let default_mode = StreamMode::parse(&opt_env("DEFAULT_MODE", "dm"));
-        let default_emoji_mode = EmojiMode::parse(&opt_env("DEFAULT_EMOJI_MODE", "auto"));
+        let default_emoji_mode = EmojiMode::parse(&opt_env("DEFAULT_EMOJI_MODE", "premium"));
 
         let default_call = CallSettings {
             stream_type: opt_env("DEFAULT_STREAM_TYPE", "audio").to_ascii_lowercase(),
