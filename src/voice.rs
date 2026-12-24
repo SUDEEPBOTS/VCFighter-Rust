@@ -708,7 +708,7 @@ mod native {
             channel_count: 2,
             input: path.to_string(),
             keep_open: false,
-            bitrate: Some(96_000),
+            bitrate: Some(128_000),
             format: Some(Format::Auto),
             max_delay_ms: None,
         };

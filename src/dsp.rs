@@ -4,7 +4,7 @@
 //! to disk on every call, `PcmDsp` processes signed 16-bit PCM frames directly in RAM
 //! with zero disk I/O and zero subprocess startup overhead.
 
-use crate::config::{DspSettings, PitchMode};
+use crate::config::{DspSettings, FxMode, PitchMode};
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,32 +14,97 @@ use tracing::{info, warn};
 static FILTERED_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Build an FFmpeg `-af` filter chain matching `DspSettings`.
+/// Always resamples to 48 kHz first and disables `alimiter` auto-attenuation
+/// (`level=0`) so loud presets hit full scale across every input format.
 pub fn build_ffmpeg_filter_str(cfg: &DspSettings) -> String {
-    let mut filters = Vec::new();
+    if cfg.is_clean() {
+        return String::new();
+    }
+    let mut filters = vec!["aresample=48000".to_string()];
 
-    if (cfg.volume - 1.0).abs() > 0.01 {
-        filters.push(format!("volume={:.2}", cfg.volume.clamp(0.1, 50.0)));
+    // Heavy FX chains already include tuned EQ/compression/saturation stages.
+    match cfg.fx {
+        FxMode::None => {
+            if (cfg.volume - 1.0).abs() > 0.01 {
+                filters.push(format!("volume={:.2}", cfg.volume.clamp(0.1, 100.0)));
+            }
+            if cfg.compressor {
+                filters.push(
+                    "acompressor=threshold=-24dB:ratio=20:attack=2:release=40:makeup=24dB"
+                        .to_string(),
+                );
+            }
+            if cfg.bass > 0 {
+                filters.push(format!("bass=g={}:f=90:w=0.6", cfg.bass.clamp(0, 40)));
+            }
+            if cfg.echo {
+                filters.push("aecho=0.8:0.9:350:0.35".to_string());
+            }
+        }
+        FxMode::Warzone => {
+            filters.push(format!("bass=g={}:f=90:w=0.6", cfg.bass.max(28).clamp(0, 40)));
+            filters.push("equalizer=f=2500:t=q:w=1.2:g=10".to_string());
+            filters.push(
+                "acompressor=threshold=-24dB:ratio=20:attack=2:release=40:makeup=24dB".to_string(),
+            );
+            filters.push(format!("volume={:.2}", cfg.volume.max(12.0).clamp(0.1, 100.0)));
+            filters.push("asoftclip=type=tanh:param=3".to_string());
+            filters.push("extrastereo=m=2.2".to_string());
+        }
+        FxMode::Subquake => {
+            filters.push(format!("bass=g={}:f=60:w=0.6", cfg.bass.max(38).clamp(0, 40)));
+            filters.push("bass=g=24:f=110:w=0.7".to_string());
+            filters.push("equalizer=f=3000:t=q:w=1.5:g=6".to_string());
+            filters.push("acompressor=threshold=-22dB:ratio=16:makeup=18dB".to_string());
+            filters.push(format!("volume={:.2}", cfg.volume.max(6.0).clamp(0.1, 100.0)));
+            filters.push("asoftclip=type=atan:param=3".to_string());
+            filters.push("extrastereo=m=1.8".to_string());
+        }
+        FxMode::Overdrive => {
+            filters.push(
+                "acompressor=threshold=-24dB:ratio=18:attack=2:release=40:makeup=22dB".to_string(),
+            );
+            filters.push("equalizer=f=2200:t=q:w=1.2:g=10".to_string());
+            filters.push(format!("volume={:.2}", cfg.volume.max(4.0).clamp(0.1, 100.0)));
+            filters.push("asoftclip=type=tanh:param=3".to_string());
+        }
+        FxMode::Cursed => {
+            filters.push("acompressor=threshold=-26dB:ratio=20:makeup=22dB".to_string());
+            filters.push("acrusher=level_in=4:level_out=2:bits=5:mode=log:aa=0".to_string());
+            filters.push("equalizer=f=1000:t=q:w=0.8:g=10".to_string());
+            filters.push("aecho=0.8:0.88:120|240:0.45|0.3".to_string());
+            filters.push("asoftclip=type=tanh:param=3".to_string());
+            filters.push(format!("volume={:.2}", cfg.volume.max(4.0).clamp(0.1, 100.0)));
+        }
+        FxMode::Stadium => {
+            filters.push(format!("bass=g={}:f=80:w=0.7", cfg.bass.max(18).clamp(0, 40)));
+            filters.push("acompressor=threshold=-26dB:ratio=18:makeup=22dB".to_string());
+            filters.push("extrastereo=m=2.5".to_string());
+            filters.push("aecho=0.8:0.9:180|360|540:0.45|0.35|0.25".to_string());
+            filters.push(format!("volume={:.2}", cfg.volume.max(4.0).clamp(0.1, 100.0)));
+            filters.push("asoftclip=type=tanh:param=2.5".to_string());
+        }
+        FxMode::Siren => {
+            filters.push("acompressor=threshold=-26dB:ratio=20:makeup=24dB".to_string());
+            filters.push("tremolo=f=9:d=0.85".to_string());
+            filters.push("flanger=delay=4:depth=5:speed=2.5".to_string());
+            filters.push(format!("volume={:.2}", cfg.volume.max(6.0).clamp(0.1, 100.0)));
+            filters.push("asoftclip=type=tanh:param=3".to_string());
+        }
     }
-    if cfg.compressor {
-        filters.push("acompressor=ratio=20:makeup=24".to_string());
-    }
-    if cfg.limiter {
-        filters.push("alimiter=limit=-0.5dB".to_string());
-    }
-    if cfg.bass > 0 {
-        filters.push(format!("bass=g={}", cfg.bass.clamp(0, 40)));
-    }
+
     match cfg.pitch {
         PitchMode::Normal => {}
-        PitchMode::Demon => filters.push(
-            "aresample=48000,asetrate=33600,aresample=48000,atempo=1.4286".to_string(),
-        ),
-        PitchMode::Chipmunk => filters.push(
-            "aresample=48000,asetrate=76800,aresample=48000,atempo=0.625".to_string(),
-        ),
+        PitchMode::Demon => {
+            filters.push("asetrate=33600,aresample=48000,atempo=1.4286".to_string())
+        }
+        PitchMode::Chipmunk => {
+            filters.push("asetrate=76800,aresample=48000,atempo=0.625".to_string())
+        }
     }
-    if cfg.echo {
-        filters.push("aecho=0.8:0.9:350:0.35".to_string());
+
+    if cfg.limiter || cfg.fx != FxMode::None {
+        filters.push("alimiter=limit=0.99:level=0".to_string());
     }
     filters.join(",")
 }
@@ -67,6 +132,12 @@ pub async fn apply_ffmpeg_filters(input_path: &Path, cfg: &DspSettings) -> PathB
         .arg(&filter_str)
         .arg("-c:a")
         .arg("libopus")
+        .arg("-b:a")
+        .arg("128k")
+        .arg("-vbr")
+        .arg("on")
+        .arg("-application")
+        .arg("audio")
         .arg("-ar")
         .arg("48000")
         .arg("-ac")
@@ -155,7 +226,7 @@ impl PcmDsp {
         if self.cfg.is_clean() {
             return;
         }
-        let gain = self.cfg.volume.clamp(0.1, 50.0);
+        let gain = self.cfg.volume.clamp(0.1, 100.0);
         let use_bass = self.cfg.bass > 0;
         let use_comp = self.cfg.compressor;
         let use_lim = self.cfg.limiter;
@@ -296,14 +367,21 @@ mod tests {
             bass: 15,
             pitch: PitchMode::Demon,
             echo: true,
+            fx: FxMode::None,
         };
         let s = build_ffmpeg_filter_str(&cfg);
         assert!(s.contains("volume=2.00"));
         assert!(s.contains("acompressor="));
-        assert!(s.contains("alimiter="));
-        assert!(s.contains("bass=g=15"));
-        assert!(s.contains("aresample=48000,asetrate=33600,aresample=48000,atempo=1.4286"));
+        assert!(s.contains("alimiter=limit=0.99:level=0"));
+        assert!(s.contains("bass=g=15:f=90"));
+        assert!(s.contains("asetrate=33600,aresample=48000,atempo=1.4286"));
         assert!(s.contains("aecho="));
+
+        let war = DspSettings::from_preset("war").unwrap();
+        let ws = build_ffmpeg_filter_str(&war);
+        assert!(ws.contains("asoftclip=type=tanh:param=3"));
+        assert!(ws.contains("extrastereo=m=2.2"));
+        assert!(ws.contains("alimiter=limit=0.99:level=0"));
 
         let chip = DspSettings {
             pitch: PitchMode::Chipmunk,

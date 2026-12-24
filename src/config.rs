@@ -122,6 +122,67 @@ impl PitchMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FxMode {
+    #[default]
+    None,
+    Warzone,
+    Subquake,
+    Overdrive,
+    Cursed,
+    Stadium,
+    Siren,
+}
+
+impl FxMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "clean" => Some(Self::None),
+            "warzone" | "war" | "loud" | "raid" => Some(Self::Warzone),
+            "subquake" | "quake" | "earth" | "sub" => Some(Self::Subquake),
+            "overdrive" | "drive" | "clip" => Some(Self::Overdrive),
+            "cursed" | "bitcrush" | "horror" => Some(Self::Cursed),
+            "stadium" | "arena" | "hall" => Some(Self::Stadium),
+            "siren" | "chaos" | "wobble" => Some(Self::Siren),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Warzone => "warzone",
+            Self::Subquake => "subquake",
+            Self::Overdrive => "overdrive",
+            Self::Cursed => "cursed",
+            Self::Stadium => "stadium",
+            Self::Siren => "siren",
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Warzone => "Warzone",
+            Self::Subquake => "Subquake",
+            Self::Overdrive => "Overdrive",
+            Self::Cursed => "Cursed",
+            Self::Stadium => "Stadium",
+            Self::Siren => "Siren",
+        }
+    }
+    pub fn next(&self) -> Self {
+        match self {
+            Self::None => Self::Warzone,
+            Self::Warzone => Self::Subquake,
+            Self::Subquake => Self::Overdrive,
+            Self::Overdrive => Self::Cursed,
+            Self::Cursed => Self::Stadium,
+            Self::Stadium => Self::Siren,
+            Self::Siren => Self::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DspSettings {
     pub volume: f32,
@@ -130,6 +191,8 @@ pub struct DspSettings {
     pub bass: i32,
     pub pitch: PitchMode,
     pub echo: bool,
+    #[serde(default)]
+    pub fx: FxMode,
 }
 
 impl Default for DspSettings {
@@ -141,6 +204,7 @@ impl Default for DspSettings {
             bass: 0,
             pitch: PitchMode::Normal,
             echo: false,
+            fx: FxMode::None,
         }
     }
 }
@@ -153,11 +217,22 @@ impl DspSettings {
             && self.bass == 0
             && self.pitch == PitchMode::Normal
             && !self.echo
+            && self.fx == FxMode::None
     }
 
     pub fn profile_name(&self) -> &'static str {
         if self.is_clean() {
             "Clean (Bypass)"
+        } else if self.fx != FxMode::None {
+            match self.fx {
+                FxMode::Warzone => "Warzone MAX",
+                FxMode::Subquake => "Subquake",
+                FxMode::Overdrive => "Overdrive",
+                FxMode::Cursed => "Cursed Demon",
+                FxMode::Stadium => "Stadium Hall",
+                FxMode::Siren => "Siren Chaos",
+                FxMode::None => "Custom DSP",
+            }
         } else if self.volume >= 10.0 && self.compressor && self.limiter && self.bass >= 30 {
             "Studio Max"
         } else if self.bass >= 15 && !self.echo && self.pitch == PitchMode::Normal {
@@ -171,17 +246,18 @@ impl DspSettings {
         }
     }
 
-    /// Apply a named preset (`clean`, `bass`, `max`, `deep`, `high`).
+    /// Apply a named preset (`clean`, `bass`, `max`, `war`, `quake`, `cursed`, `arena`, `siren`, `drive`, `deep`, `high`).
     pub fn from_preset(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "clean" | "reset" | "normal" => Some(Self::default()),
             "bass" | "boost" => Some(Self {
-                volume: 2.0,
-                compressor: false,
+                volume: 2.5,
+                compressor: true,
                 limiter: true,
-                bass: 20,
+                bass: 24,
                 pitch: PitchMode::Normal,
                 echo: false,
+                fx: FxMode::None,
             }),
             "max" | "studio" => Some(Self {
                 volume: 12.0,
@@ -190,22 +266,79 @@ impl DspSettings {
                 bass: 30,
                 pitch: PitchMode::Normal,
                 echo: false,
+                fx: FxMode::None,
             }),
-            "deep" | "demon" | "reverb" => Some(Self {
-                volume: 1.5,
+            "war" | "warzone" | "raid" | "loud" => Some(Self {
+                volume: 20.0,
                 compressor: true,
                 limiter: true,
-                bass: 10,
+                bass: 30,
+                pitch: PitchMode::Normal,
+                echo: false,
+                fx: FxMode::Warzone,
+            }),
+            "quake" | "subquake" | "earth" | "sub" => Some(Self {
+                volume: 10.0,
+                compressor: true,
+                limiter: true,
+                bass: 40,
+                pitch: PitchMode::Normal,
+                echo: false,
+                fx: FxMode::Subquake,
+            }),
+            "drive" | "overdrive" | "clip" => Some(Self {
+                volume: 8.0,
+                compressor: true,
+                limiter: true,
+                bass: 18,
+                pitch: PitchMode::Normal,
+                echo: false,
+                fx: FxMode::Overdrive,
+            }),
+            "cursed" | "horror" | "bitcrush" => Some(Self {
+                volume: 12.0,
+                compressor: true,
+                limiter: true,
+                bass: 20,
                 pitch: PitchMode::Demon,
                 echo: true,
+                fx: FxMode::Cursed,
+            }),
+            "arena" | "stadium" | "hall" => Some(Self {
+                volume: 8.0,
+                compressor: true,
+                limiter: true,
+                bass: 18,
+                pitch: PitchMode::Normal,
+                echo: true,
+                fx: FxMode::Stadium,
+            }),
+            "siren" | "chaos" | "wobble" => Some(Self {
+                volume: 10.0,
+                compressor: true,
+                limiter: true,
+                bass: 15,
+                pitch: PitchMode::Normal,
+                echo: false,
+                fx: FxMode::Siren,
+            }),
+            "deep" | "demon" | "reverb" => Some(Self {
+                volume: 2.0,
+                compressor: true,
+                limiter: true,
+                bass: 14,
+                pitch: PitchMode::Demon,
+                echo: true,
+                fx: FxMode::None,
             }),
             "high" | "chipmunk" => Some(Self {
-                volume: 1.2,
+                volume: 1.5,
                 compressor: false,
                 limiter: true,
                 bass: 0,
                 pitch: PitchMode::Chipmunk,
                 echo: false,
+                fx: FxMode::None,
             }),
             _ => None,
         }
@@ -356,7 +489,7 @@ impl AppConfig {
             volume: opt_env("DEFAULT_VOLUME", "1.0")
                 .parse::<f32>()
                 .unwrap_or(1.0)
-                .clamp(0.1, 50.0),
+                .clamp(0.1, 100.0),
             compressor: parse_bool(&opt_env("DEFAULT_COMPRESSOR", "false")),
             limiter: parse_bool(&opt_env("DEFAULT_LIMITER", "false")),
             bass: opt_env("DEFAULT_BASS", "0")
@@ -365,6 +498,7 @@ impl AppConfig {
                 .clamp(0, 40),
             pitch: PitchMode::parse(&opt_env("DEFAULT_PITCH", "normal")),
             echo: parse_bool(&opt_env("DEFAULT_ECHO", "false")),
+            fx: FxMode::parse(&opt_env("DEFAULT_FX", "none")).unwrap_or(FxMode::None),
         };
 
         let port = opt_env("PORT", "8080").parse::<u16>().unwrap_or(8080);
@@ -446,6 +580,13 @@ mod tests {
 
         let deep = DspSettings::from_preset("deep").unwrap();
         assert_eq!(deep.profile_name(), "Deep Reverb");
+
+        let war = DspSettings::from_preset("war").unwrap();
+        assert_eq!(war.profile_name(), "Warzone MAX");
+        assert_eq!(war.fx, FxMode::Warzone);
+
+        let cursed = DspSettings::from_preset("cursed").unwrap();
+        assert_eq!(cursed.profile_name(), "Cursed Demon");
 
         assert!(DspSettings::from_preset("unknown").is_none());
     }

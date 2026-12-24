@@ -183,8 +183,9 @@ pub fn build_help_card(ctx: EmojiCtx) -> RichCard {
          {chat} <code>/dm</code> / <code>/auto</code> — Switch streaming mode</blockquote>\n\n\
          <blockquote expandable>{sliders} <b>{dsp}</b>\n\
          {eq} <code>/dsp</code> — Open interactive DSP Studio\n\
-         {star} <code>/preset &lt;clean|bass|max|deep|high&gt;</code> — Quick preset\n\
-         {vol} <code>/vol &lt;0.1-50&gt;</code> — Set output gain\n\
+         {star} <code>/preset &lt;clean|bass|max|war|quake|cursed|drive|arena|siren&gt;</code> — Preset\n\
+         {bolt_i} <code>/fx &lt;none|warzone|subquake|overdrive|cursed|stadium|siren&gt;</code> — Heavy FX\n\
+         {vol} <code>/vol &lt;0.1-100&gt;</code> — Set output gain\n\
          {fire} <code>/bass &lt;0-40&gt;</code> — Set low-shelf bass boost (dB)\n\
          {music} <code>/pitch &lt;normal|demon|chipmunk&gt;</code> — Pitch profile</blockquote>\n\n\
          <blockquote expandable>{gear} <b>{ctrl}</b>\n\
@@ -213,6 +214,7 @@ pub fn build_help_card(ctx: EmojiCtx) -> RichCard {
         dsp = small_caps("AUDIO DSP"),
         eq = ctx.icon("EQUALIZER"),
         star = ctx.icon("STAR"),
+        bolt_i = ctx.icon("BOLT"),
         vol = ctx.icon("VOLUME_UP"),
         fire = ctx.icon("FIRE"),
         music = ctx.icon("MUSIC"),
@@ -354,8 +356,9 @@ pub fn build_dsp_card(ctx: EmojiCtx, dsp: &DspSettings) -> RichCard {
          <blockquote>{vol} <b>Volume:</b> <code>{v:.1}x</code>\n\
          {fire} <b>Bass EQ:</b> <code>+{bass} dB</code>\n\
          {mic} <b>Pitch:</b> <code>{pitch}</code>\n\
+         {bolt} <b>FX Engine:</b> <code>{fx}</code>\n\
          {check} <b>Compressor:</b> <code>{comp}</code>\n\
-         {shield} <b>Limiter (-0.5dB):</b> <code>{lim}</code>\n\
+         {shield} <b>Brickwall Limiter:</b> <code>{lim}</code>\n\
          {loop_} <b>Echo:</b> <code>{echo}</code></blockquote>\n\
          <i>Active Profile:</i> <b>{prof}</b>",
         sl = ctx.icon("SLIDERS"),
@@ -366,6 +369,8 @@ pub fn build_dsp_card(ctx: EmojiCtx, dsp: &DspSettings) -> RichCard {
         bass = dsp.bass,
         mic = ctx.icon("MIC"),
         pitch = dsp.pitch.label(),
+        bolt = ctx.icon("BOLT"),
+        fx = dsp.fx.label(),
         check = ctx.icon("CHECK"),
         comp = on(dsp.compressor),
         shield = ctx.icon("SHIELD"),
@@ -379,17 +384,22 @@ pub fn build_dsp_card(ctx: EmojiCtx, dsp: &DspSettings) -> RichCard {
         vec![
             RichButton::cb_styled(ctx, Some("SPARKLES"), "Clean", "dsp:preset:clean", None),
             RichButton::cb_styled(ctx, Some("FIRE"), "Bass Boost", "dsp:preset:bass", Some(BtnStyle::Primary)),
-            RichButton::cb_styled(ctx, Some("BOLT"), "Studio Max", "dsp:preset:max", Some(BtnStyle::Danger)),
+            RichButton::cb_styled(ctx, Some("BOLT"), "Studio Max", "dsp:preset:max", Some(BtnStyle::Primary)),
+        ],
+        vec![
+            RichButton::cb_styled(ctx, Some("BOLT"), "Warzone", "dsp:preset:war", Some(BtnStyle::Danger)),
+            RichButton::cb_styled(ctx, Some("FIRE"), "Subquake", "dsp:preset:quake", Some(BtnStyle::Primary)),
+            RichButton::cb_styled(ctx, Some("STAR"), "Cursed", "dsp:preset:cursed", Some(BtnStyle::Danger)),
         ],
         vec![
             RichButton::cb(ctx, Some("VOLUME_DOWN"), "Vol 1x", "dsp:vol:1"),
-            RichButton::cb(ctx, Some("VOLUME_UP"), "Vol 3x", "dsp:vol:3"),
-            RichButton::cb(ctx, Some("FIRE"), "Vol 10x", "dsp:vol:10"),
+            RichButton::cb(ctx, Some("VOLUME_UP"), "Vol 10x", "dsp:vol:10"),
+            RichButton::cb(ctx, Some("FIRE"), "Vol 25x", "dsp:vol:25"),
         ],
         vec![
             RichButton::cb(ctx, Some("MUSIC"), "Bass 0", "dsp:bass:0"),
-            RichButton::cb(ctx, Some("FIRE"), "Bass 15", "dsp:bass:15"),
-            RichButton::cb(ctx, Some("BOLT"), "Bass 30", "dsp:bass:30"),
+            RichButton::cb(ctx, Some("FIRE"), "Bass 20", "dsp:bass:20"),
+            RichButton::cb(ctx, Some("BOLT"), "Bass 40", "dsp:bass:40"),
         ],
         vec![
             RichButton::cb_styled(
@@ -416,9 +426,20 @@ pub fn build_dsp_card(ctx: EmojiCtx, dsp: &DspSettings) -> RichCard {
         ],
         vec![
             RichButton::cb(ctx, Some("MIC"), format!("Pitch: {}", dsp.pitch.as_str()), "dsp:pitch:cycle"),
-            RichButton::cb(ctx, Some("REFRESH"), "Reset", "dsp:reset"),
+            RichButton::cb_styled(
+                ctx,
+                Some("BOLT"),
+                format!("FX: {}", dsp.fx.label()),
+                "dsp:fx:cycle",
+                if dsp.fx != crate::config::FxMode::None {
+                    Some(BtnStyle::Danger)
+                } else {
+                    None
+                },
+            ),
         ],
         vec![
+            RichButton::cb(ctx, Some("REFRESH"), "Reset", "dsp:reset"),
             RichButton::cb_styled(ctx, Some("BACK"), "Back", "panel:home", Some(BtnStyle::Primary)),
             RichButton::cb_styled(ctx, Some("CLOSE"), "Close", "panel:close", Some(BtnStyle::Danger)),
         ],

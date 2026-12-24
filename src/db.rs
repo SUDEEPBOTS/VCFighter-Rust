@@ -3,7 +3,7 @@
 //! Collections: `settings`, `dsp`, `userbots`, `targets`, `sudo`, `recordings`, `access_hashes`.
 
 use crate::config::{
-    AppConfig, CallSettings, DspSettings, EmojiMode, PitchMode, StreamMode, SudoPerms,
+    AppConfig, CallSettings, DspSettings, EmojiMode, FxMode, PitchMode, StreamMode, SudoPerms,
 };
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
@@ -152,7 +152,7 @@ impl Db {
         {
             let mut d = self.dsp_cache.write().await;
             if let Ok(v) = doc.get_f64("volume") {
-                d.volume = (v as f32).clamp(0.1, 50.0);
+                d.volume = (v as f32).clamp(0.1, 100.0);
             }
             if let Ok(b) = doc.get_bool("compressor") {
                 d.compressor = b;
@@ -168,6 +168,11 @@ impl Db {
             }
             if let Ok(b) = doc.get_bool("echo") {
                 d.echo = b;
+            }
+            if let Ok(fx) = doc.get_str("fx") {
+                if let Some(m) = FxMode::parse(fx) {
+                    d.fx = m;
+                }
             }
         } else {
             let d = self.dsp_cache.read().await.clone();
@@ -304,6 +309,7 @@ impl Db {
                     "bass": d.bass,
                     "pitch": d.pitch.as_str(),
                     "echo": d.echo,
+                    "fx": d.fx.as_str(),
                 }},
             )
             .with_options(UpdateOptions::builder().upsert(true).build())
@@ -315,7 +321,7 @@ impl Db {
         let snapshot = {
             let mut d = self.dsp_cache.write().await;
             f(&mut d);
-            d.volume = d.volume.clamp(0.1, 50.0);
+            d.volume = d.volume.clamp(0.1, 100.0);
             d.bass = d.bass.clamp(0, 40);
             d.clone()
         };

@@ -2,7 +2,7 @@
 //! inline panel callbacks, and adaptive Premium emoji resolver.
 
 use crate::bot_api::BotApi;
-use crate::config::{DspSettings, EmojiMode, Perm, PitchMode, StreamMode};
+use crate::config::{DspSettings, EmojiMode, FxMode, Perm, PitchMode, StreamMode};
 use crate::db::{unix_now, UserbotRecord};
 use crate::login::{start_phone_login, submit_2fa, submit_otp, LoginState, StepResult};
 use crate::state::AppState;
@@ -704,7 +704,7 @@ async fn dispatch_command(
             }
             let Ok(v) = args.trim().parse::<f32>() else {
                 bot_api
-                    .send_text(chat_id, Some(msg_id), &format!("{} Usage: <code>/vol &lt;0.1-50&gt;</code>", ctx.icon("INFO")), ctx)
+                    .send_text(chat_id, Some(msg_id), &format!("{} Usage: <code>/vol &lt;0.1-100&gt;</code>", ctx.icon("INFO")), ctx)
                     .await;
                 return;
             };
@@ -756,6 +756,28 @@ async fn dispatch_command(
                 )
                 .await;
         }
+        "fx" => {
+            if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Dsp, ctx).await {
+                return;
+            }
+            let Some(fx) = FxMode::parse(args) else {
+                bot_api
+                    .send_text(
+                        chat_id,
+                        Some(msg_id),
+                        &format!(
+                            "{} Usage: <code>/fx none|warzone|subquake|overdrive|cursed|stadium|siren</code>",
+                            ctx.icon("INFO")
+                        ),
+                        ctx,
+                    )
+                    .await;
+                return;
+            };
+            let dsp = state.db.update_dsp(|d| d.fx = fx).await.unwrap_or_default();
+            spawn_dsp_reapply(state, dsp.clone());
+            let _ = bot_api.send_card(chat_id, Some(msg_id), &build_dsp_card(ctx, &dsp)).await;
+        }
         "preset" => {
             if !require_perm(bot_api, state, chat_id, sender_id, msg_id, Perm::Dsp, ctx).await {
                 return;
@@ -765,7 +787,10 @@ async fn dispatch_command(
                     .send_text(
                         chat_id,
                         Some(msg_id),
-                        &format!("{} Usage: <code>/preset clean|bass|max|deep|high</code>", ctx.icon("INFO")),
+                        &format!(
+                            "{} Usage: <code>/preset clean|bass|max|war|quake|cursed|drive|arena|siren|deep|high</code>",
+                            ctx.icon("INFO")
+                        ),
                         ctx,
                     )
                     .await;
@@ -1488,14 +1513,14 @@ pub async fn handle_callback(
                 let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
             }
         }
-        "dsp:vol:1" | "dsp:vol:3" | "dsp:vol:10" => {
+        "dsp:vol:1" | "dsp:vol:3" | "dsp:vol:10" | "dsp:vol:25" => {
             let v: f32 = data.rsplit(':').next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
             let dsp = state.db.update_dsp(|d| d.volume = v).await.unwrap_or_default();
             spawn_dsp_reapply(&state, dsp.clone());
             bot_api.answer_callback(query_id, Some(&format!("Volume: {v:.1}x")), false).await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
         }
-        "dsp:bass:0" | "dsp:bass:15" | "dsp:bass:30" => {
+        "dsp:bass:0" | "dsp:bass:15" | "dsp:bass:20" | "dsp:bass:30" | "dsp:bass:40" => {
             let b: i32 = data.rsplit(':').next().and_then(|s| s.parse().ok()).unwrap_or(0);
             let dsp = state.db.update_dsp(|d| d.bass = b).await.unwrap_or_default();
             spawn_dsp_reapply(&state, dsp.clone());
@@ -1524,6 +1549,14 @@ pub async fn handle_callback(
             let dsp = state.db.update_dsp(|d| d.pitch = d.pitch.next()).await.unwrap_or_default();
             spawn_dsp_reapply(&state, dsp.clone());
             bot_api.answer_callback(query_id, Some(dsp.pitch.label()), false).await;
+            let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
+        }
+        "dsp:fx:cycle" => {
+            let dsp = state.db.update_dsp(|d| d.fx = d.fx.next()).await.unwrap_or_default();
+            spawn_dsp_reapply(&state, dsp.clone());
+            bot_api
+                .answer_callback(query_id, Some(&format!("FX: {}", dsp.fx.label())), false)
+                .await;
             let _ = bot_api.edit_card(chat_id, message_id, &build_dsp_card(ctx, &dsp)).await;
         }
         "dsp:reset" => {
