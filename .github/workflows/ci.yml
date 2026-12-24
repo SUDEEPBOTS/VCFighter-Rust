@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check (offline, no-default-features)
+        run: cargo check --no-default-features
+      - name: Unit tests (DSP, Config, Rich Emoji)
+        run: cargo test --no-default-features -- --nocapture
+      - name: Check (voice-native with ntgcalls)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pkg-config libssl-dev cmake clang libclang-dev
+          cargo check --features voice-native

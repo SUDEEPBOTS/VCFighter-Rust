@@ -1,0 +1,60 @@
+[package]
+name = "vcfighter-rust"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Telegram multi-client Voice Chat & real-time Audio DSP engine in Rust"
+license = "MIT"
+readme = "README.md"
+
+[features]
+default = ["voice-native"]
+# Voice streaming via native NTgCalls WebRTC engine.
+# Use `--no-default-features` for fast offline unit-test builds.
+voice-native = ["dep:ntgcalls"]
+
+[dependencies]
+tokio = { version = "1.43", features = ["full"] }
+tokio-util = "0.7"
+futures = "0.3"
+bytes = "1"
+
+# Native Rust Telegram MTProto (Bot + Userbot pool) & WebRTC Voice Chat
+ferogram = "0.6"
+ferogram-session = "0.6"
+ferogram-tl-types = "0.6"
+ntgcalls = { version = "=4.0.0-beta07", optional = true }
+
+# Database
+mongodb = { version = "3.1", features = ["rustls-tls"] }
+
+# Health / Telemetry Web Server
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+# Serialization & Config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dotenvy = "0.15"
+
+# Concurrency & Utilities
+dashmap = "6"
+once_cell = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+sysinfo = "0.33"
+
+# Logging & Errors
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+anyhow = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 4
+strip = true
